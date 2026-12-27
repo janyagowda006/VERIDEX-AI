@@ -78,11 +78,21 @@ def test_schema_endpoint_aliases():
     """
     Test /api/tools/sql-schema and /api/tools/schema return identical schema.
     """
-    resp1 = client.get("/api/tools/sql-schema")
+    assert client.get("/api/tools/sql-schema").status_code == 401
+    assert client.get("/api/tools/schema").status_code == 401
+
+    login = client.post("/api/auth/login", json={
+        "email": "analyst@veridex.ai",
+        "password": "password123"
+    })
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    resp1 = client.get("/api/tools/sql-schema", headers=headers)
     assert resp1.status_code == 200
     data1 = resp1.json()
 
-    resp2 = client.get("/api/tools/schema")
+    resp2 = client.get("/api/tools/schema", headers=headers)
     assert resp2.status_code == 200
     data2 = resp2.json()
 

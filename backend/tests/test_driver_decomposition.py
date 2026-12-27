@@ -519,7 +519,7 @@ def test_waterfall_reconciliation_and_accumulation(planted_decline_db):
 # ==============================================================================
 # 12. API Endpoint verification (POST /tools/decompose)
 # ==============================================================================
-def test_api_endpoint_tools_decompose(planted_decline_db):
+def test_api_endpoint_tools_decompose(planted_decline_db, a1_headers):
     def override_get_db():
         try:
             yield planted_decline_db
@@ -527,7 +527,7 @@ def test_api_endpoint_tools_decompose(planted_decline_db):
             pass
 
     app.dependency_overrides[get_db] = override_get_db
-    client = TestClient(app)
+    client = TestClient(app, headers=a1_headers(planted_decline_db))
 
     payload = {
         "metric": "revenue",

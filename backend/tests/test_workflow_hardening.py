@@ -318,14 +318,14 @@ def test_phase_8h_investigation_persistence(test_db_session):
     assert detail.review_count == 0
 
 
-def test_phase_8i_human_review_workflow(test_db_session):
+def test_phase_8i_human_review_workflow(test_db_session, a1_headers, monkeypatch):
     """
     PHASE 8I: Human Review & Self-Review Prevention test.
     Verifies:
     1. Authorized reviewer can approve/reject.
     2. Reviewer notes persist.
     """
-    app.dependency_overrides[get_db] = lambda: test_db_session
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: test_db_session)
     client = TestClient(app)
 
     # 1. Create an investigation owned by usr_analyst_01
@@ -346,7 +346,7 @@ def test_phase_8i_human_review_workflow(test_db_session):
     res_self = client.post(
         f"/api/investigations/{inv_id}/review",
         json={"review_status": "APPROVED", "reviewer_id": "usr_analyst_01", "review_notes": "Self approving my own work"},
-        headers={"X-Veridex-Mock-User-Id": "usr_analyst_01", "X-Veridex-Mock-Role": "ANALYST"}
+        headers=a1_headers(test_db_session, "ANALYST")
     )
     assert res_self.status_code == 403
     assert "Self-Review Blocked" in res_self.json()["detail"] or "not authorized" in res_self.json()["detail"]
@@ -355,7 +355,7 @@ def test_phase_8i_human_review_workflow(test_db_session):
     res_rev = client.post(
         f"/api/investigations/{inv_id}/review",
         json={"review_status": "APPROVED", "reviewer_id": "usr_reviewer_01", "review_notes": "Verified evidence provenance."},
-        headers={"X-Veridex-Mock-User-Id": "usr_reviewer_01", "X-Veridex-Mock-Role": "REVIEWER"}
+        headers=a1_headers(test_db_session, "REVIEWER")
     )
     assert res_rev.status_code == 200
     assert res_rev.json()["review_status"] == "APPROVED"

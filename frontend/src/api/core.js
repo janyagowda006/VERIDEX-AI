@@ -65,12 +65,12 @@ export async function apiRequest(endpoint, options = {}) {
 
   const url = buildApiUrl(endpoint);
   const requestHeaders = { ...headers };
+  const requestToken = skipAuth ? null : getAuthToken();
 
   // Attach Authorization header if authenticated and not skipped
   if (!skipAuth) {
-    const token = getAuthToken();
-    if (token && !requestHeaders['Authorization']) {
-      requestHeaders['Authorization'] = `Bearer ${token}`;
+    if (requestToken && !requestHeaders['Authorization']) {
+      requestHeaders['Authorization'] = `Bearer ${requestToken}`;
     }
   }
 
@@ -133,7 +133,9 @@ export async function apiRequest(endpoint, options = {}) {
   }
 
   // Handle HTTP 401 Unauthorized
-  if (response.status === 401) {
+  if (response.status === 401 && !skipAuth && !signal?.aborted &&
+      requestToken && getAuthToken() === requestToken &&
+      requestHeaders['Authorization'] === `Bearer ${requestToken}`) {
     handleUnauthorized();
   }
 

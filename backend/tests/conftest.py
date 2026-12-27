@@ -40,3 +40,41 @@ def test_db_session():
 
     yield session
     session.close()
+
+
+@pytest.fixture
+def a1_headers():
+    """Real signed Bearer tokens for explicit roles in isolated test DBs."""
+    from app.core.auth import create_access_token
+    from app.models.user import User
+
+    def issue(db, role="ANALYST"):
+        user_id = f"usr_{role.lower()}_01"
+        user = db.query(User).filter_by(user_id=user_id).one_or_none()
+        if user is None:
+            assert seed_default_users_if_needed(
+                db, environment="development", allow_test_seed=True
+            ) is True
+            user = db.query(User).filter_by(user_id=user_id).one()
+        assert user.is_active and user.role == role
+        token = create_access_token(
+            {"user_id": user.user_id, "email": user.email, "role": user.role},
+            environment="development"
+        )
+        return {"Authorization": f"Bearer {token}"}
+
+    return issue
+
+
+@pytest.fixture
+def a1_verifier_client(test_db_session, a1_headers):
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+    from app.core.db import get_db
+
+    test_app = create_app(environment="development")
+    test_app.dependency_overrides[get_db] = lambda: test_db_session
+    with TestClient(
+        test_app, headers=a1_headers(test_db_session)
+    ) as client:
+        yield client

@@ -18,7 +18,7 @@ import { SourcesView } from './components/views/SourcesView.jsx';
 import './App.css';
 
 function AppWorkspace() {
-  const { currentUser, isAuthenticated, isLoading: authLoading, login, logout, authError } = useAuth();
+  const { currentUser, logout } = useAuth();
 
   const [activeView, setActiveView] = useState('overview');
   const [data, setData] = useState(null);
@@ -220,27 +220,6 @@ function AppWorkspace() {
     history: 'Investigation History',
     settings: 'Security & Settings'
   };
-
-  // If auth is loading on initial startup
-  if (authLoading) {
-    return (
-      <div className="history-state-container" style={{ minHeight: '100vh' }}>
-        <span className="btn-spinner" aria-hidden="true"></span>
-        <span>Initializing VERIDEX Decision Intelligence Platform...</span>
-      </div>
-    );
-  }
-
-  // If user is not authenticated, show real Login Screen
-  if (!isAuthenticated) {
-    return (
-      <LoginModal
-        isOpen={true}
-        onLogin={login}
-        initialError={authError}
-      />
-    );
-  }
 
   return (
     <div className="app-shell">
@@ -538,10 +517,37 @@ function AppWorkspace() {
   );
 }
 
+// Only mount investigation state for a verified, active session.
+function AuthGate() {
+  const { currentUser, isAuthenticated, isLoading: authLoading, login, authError } = useAuth();
+  // If auth is loading on initial startup
+  if (authLoading) {
+    return (
+      <div className="history-state-container" style={{ minHeight: '100vh' }}>
+        <span className="btn-spinner" aria-hidden="true"></span>
+        <span>Initializing VERIDEX Decision Intelligence Platform...</span>
+      </div>
+    );
+  }
+
+  // If user is not authenticated, show real Login Screen
+  if (!isAuthenticated) {
+    return (
+      <LoginModal
+        isOpen={true}
+        onLogin={login}
+        initialError={authError}
+      />
+    );
+  }
+
+  return <AppWorkspace key={`${currentUser.user_id}:${currentUser.role}`} />;
+}
+
 export function App() {
   return (
     <AuthProvider>
-      <AppWorkspace />
+      <AuthGate />
     </AuthProvider>
   );
 }

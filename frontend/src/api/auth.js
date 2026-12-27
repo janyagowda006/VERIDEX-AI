@@ -1,101 +1,97 @@
 /**
- * VERIDEX Authentication API
- * Connects to:
- * - POST /api/auth/login
- * - GET /api/auth/me
+ * VERIDEX Authentication API. Identity is always provided by the real backend.
  */
-
 import { apiRequest } from './core.js';
 import { setAuthToken, setAuthUser, clearAuthToken, getAuthToken } from './session.js';
-import { getMockLoginResponse, getMockMeResponse } from '../mocks/mockData.js';
 
-/**
- * Authenticates user credentials with real backend.
- *
- * @param {string} email
- * @param {string} password
- * @param {boolean} useMock - Fallback flag
- * @returns {Promise<{ access_token: string, token_type: string, user: Object }>}
- */
-export async function login(email, password, useMock = false) {
-  const cleanEmail = (email || '').trim();
+const ROLES = new Set(['ANALYST', 'REVIEWER', 'AUDITOR', 'ADMIN']);
+let authAttempt = 0;
 
-  if (useMock) {
-    return new Promise((resolve) => {
-      setTimeout(() => {
-        const mockRes = getMockLoginResponse(cleanEmail);
-        setAuthToken(mockRes.access_token);
-        setAuthUser(mockRes.user);
-        resolve(mockRes);
-      }, 250);
-    });
-  }
-
-  const result = await apiRequest('/api/auth/login', {
-    method: 'POST',
-    body: {
-      email: cleanEmail,
-      password: password
-    },
-    skipAuth: true
-  });
-
-  if (result?.access_token) {
-    setAuthToken(result.access_token);
-  }
-  if (result?.user) {
-    setAuthUser(result.user);
-  }
-
-  return result;
+function validProfile(user) {
+  return Boolean(
+    user &&
+    typeof user.user_id === 'string' && user.user_id.trim() &&
+    typeof user.email === 'string' && user.email.trim() &&
+    ROLES.has(user.role) &&
+    user.is_active === true
+  );
 }
 
-/**
- * Retrieves the currently authenticated user's profile from the backend.
- *
- * @param {boolean} useMock - Fallback flag
- * @param {string} devRole - Optional dev role override for mock testing
- * @param {AbortSignal} signal - Optional abort signal
- * @returns {Promise<Object|null>}
- */
-export async function getMe(useMock = false, devRole = "ANALYST", signal = null) {
-  if (useMock) {
-    return new Promise((resolve) => {
-      setTimeout(() => {
-        const mockUser = getMockMeResponse(devRole);
-        setAuthUser(mockUser);
-        resolve(mockUser);
-      }, 150);
-    });
-  }
+function validToken(token) {
+  return typeof token === 'string' && Boolean(token.trim()) &&
+    !token.startsWith('mock_jwt_token_');
+}
 
-  const token = getAuthToken();
-  if (!token) {
-    return null;
+function superseded() {
+  return new Error('Authentication request was superseded. Please sign in again.');
+}
+
+/** Mock auth is intentionally rejected, including legacy callers. */
+export async function login(email, password, useMock = false) {
+  if (useMock) {
+    throw new Error('Offline mock authentication is disabled.');
   }
+  const attempt = ++authAttempt;
+  clearAuthToken();
 
   try {
-    const user = await apiRequest('/api/auth/me', {
-      method: 'GET',
-      signal
+    const result = await apiRequest('/api/auth/login', {
+      method: 'POST',
+      body: { email: (email || '').trim(), password },
+      skipAuth: true
     });
-    if (user) {
-      setAuthUser(user);
+
+    if (attempt !== authAttempt) throw superseded();
+
+    if (!validToken(result?.access_token) ||
+        result?.token_type?.toLowerCase?.() !== 'bearer' ||
+        !validProfile(result?.user)) {
+      throw new Error('Invalid authentication response from the backend.');
     }
-    return user;
+
+    setAuthToken(result.access_token);
+    setAuthUser(result.user);
+    return result;
   } catch (err) {
-    if (err.status === 401) {
-      clearAuthToken();
-      return null;
-    }
+    if (attempt === authAttempt) clearAuthToken();
     throw err;
   }
 }
 
-/**
- * Logs out the active user and purges all credentials.
- */
-export function logout() {
-  clearAuthToken();
+/** Validate stored identity using the server, never cached or mock roles. */
+export async function getMe(useMock = false, _devRole = 'ANALYST', signal = null) {
+  if (useMock) {
+    throw new Error('Offline mock authentication is disabled.');
+  }
+
+  const token = getAuthToken();
+  const attempt = authAttempt;
+  if (!validToken(token)) {
+    clearAuthToken();
+    return null;
+  }
+
+  try {
+    const user = await apiRequest('/api/auth/me', { method: 'GET', signal });
+    if (signal?.aborted || attempt !== authAttempt || getAuthToken() !== token) {
+      return null;
+    }
+    if (!validProfile(user)) {
+      throw new Error('Invalid user profile returned by the backend.');
+    }
+    setAuthUser(user);
+    return user;
+  } catch (err) {
+    // An aborted or superseded request must not invalidate a newer session.
+    if (!signal?.aborted && attempt === authAttempt && getAuthToken() === token) {
+      clearAuthToken();
+    }
+    if (err.status === 401) return null;
+    throw err;
+  }
 }
 
+export function logout() {
+  ++authAttempt;
+  clearAuthToken();
+}

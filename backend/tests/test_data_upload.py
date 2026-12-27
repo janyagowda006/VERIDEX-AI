@@ -10,7 +10,7 @@ from app.schemas.sql_tool import SQLQueryRequest
 
 
 @pytest.fixture
-def client(test_db_session):
+def client(test_db_session, a1_headers):
     def override_get_db():
         try:
             yield test_db_session
@@ -18,7 +18,7 @@ def client(test_db_session):
             pass
 
     app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as test_client:
+    with TestClient(app, headers=a1_headers(test_db_session, "ANALYST")) as test_client:
         yield test_client
     app.dependency_overrides.clear()
 

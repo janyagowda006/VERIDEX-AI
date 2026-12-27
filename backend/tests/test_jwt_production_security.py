@@ -76,7 +76,10 @@ def test_production_startup_accepts_valid_secret():
     validate_jwt_secret_configuration(environment="production", secret=VALID_PROD_SECRET)
 
     # 2. FastAPI lifespan startup succeeds
-    prod_app = create_app(environment="production", jwt_secret=VALID_PROD_SECRET)
+    prod_app = create_app(
+        environment="production", jwt_secret=VALID_PROD_SECRET,
+        database_url="postgresql+psycopg2://fixture:fixture-only@db.example.invalid/fixture"
+    )
     with TestClient(prod_app) as client:
         resp = client.get("/health")
         assert resp.status_code == 200
@@ -180,9 +183,19 @@ def test_production_mode_disables_mock_headers_and_requires_bearer_token():
     TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
     Base.metadata.create_all(bind=engine)
     db = TestingSessionLocal()
-    seed_default_users_if_needed(db)
+    from app.models.user import User
+    from app.core.auth import get_password_hash
+    db.add(User(
+        user_id="usr_secure_test", email="secure-test@example.invalid",
+        hashed_password=get_password_hash("fixture-only-not-for-production"),
+        full_name="Secure test user", role="ANALYST", is_active=True
+    ))
+    db.commit()
 
-    prod_app = create_app(environment="production", jwt_secret=VALID_PROD_SECRET)
+    prod_app = create_app(
+        environment="production", jwt_secret=VALID_PROD_SECRET,
+        database_url="sqlite:///:memory:", allow_local_db=True
+    )
 
     def override_get_db():
         try:
@@ -208,12 +221,12 @@ def test_production_mode_disables_mock_headers_and_requires_bearer_token():
 
         # 3. Request with valid Bearer token -> 200
         valid_token = create_access_token(
-            {"user_id": "usr_analyst_01", "role": "ANALYST"},
+            {"user_id": "usr_secure_test", "role": "ANALYST"},
             secret_key=VALID_PROD_SECRET
         )
         auth_resp = client.get("/api/auth/me", headers={"Authorization": f"Bearer {valid_token}"})
         assert auth_resp.status_code == 200
-        assert auth_resp.json()["user_id"] == "usr_analyst_01"
+        assert auth_resp.json()["user_id"] == "usr_secure_test"
 
     prod_app.dependency_overrides.clear()
     db.close()
@@ -235,3 +248,42 @@ def test_secret_values_never_leak_in_exception_messages():
     except RuntimeError as e:
         # Should explain the issue without leaking any unhashed credentials
         assert "Production startup aborted" in str(e)
+
+
+@pytest.mark.parametrize("environment", ["production", "staging"])
+def test_a1_explicit_insecure_signing_secret_rejected(environment):
+    with pytest.raises(RuntimeError):
+        create_access_token(
+            {"user_id": "usr_a1_test"},
+            secret_key=KNOWN_INSECURE_JWT_SECRET,
+            environment=environment,
+        )
+
+    dev_token = create_access_token(
+        {"user_id": "usr_a1_test"},
+        secret_key=KNOWN_INSECURE_JWT_SECRET,
+        environment="development",
+    )
+
+    with pytest.raises(RuntimeError):
+        decode_access_token(
+            dev_token,
+            secret_key=KNOWN_INSECURE_JWT_SECRET,
+            environment=environment,
+        )
+
+
+@pytest.mark.parametrize("environment", ["production", "staging"])
+def test_a1_demo_seed_blocked_even_with_test_opt_in(environment):
+    from unittest.mock import MagicMock
+
+    db = MagicMock()
+
+    assert seed_default_users_if_needed(
+        db,
+        environment=environment,
+        allow_test_seed=True,
+    ) is False
+
+    db.query.assert_not_called()
+    db.commit.assert_not_called()

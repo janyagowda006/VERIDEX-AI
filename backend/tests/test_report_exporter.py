@@ -12,7 +12,7 @@ from app.schemas.investigation import InvestigationReviewCreate
 
 
 @pytest.fixture
-def client(test_db_session):
+def client(test_db_session, a1_headers):
     def override_get_db():
         try:
             yield test_db_session
@@ -20,7 +20,7 @@ def client(test_db_session):
             pass
 
     app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as c:
+    with TestClient(app, headers=a1_headers(test_db_session, "AUDITOR")) as c:
         yield c
     app.dependency_overrides.clear()
 
@@ -127,6 +127,7 @@ def test_report_exporter_json_and_markdown(test_db_session):
     InvestigationService.create_review(
         db=test_db_session,
         investigation_id=inv.investigation_id,
+        reviewer_user_id="usr_reviewer_01",
         review_data=InvestigationReviewCreate(
             review_status="APPROVED",
             reviewer_id="lead_analyst_01",
@@ -146,7 +147,7 @@ def test_report_exporter_json_and_markdown(test_db_session):
     assert len(json_data["turns"]) == 1
     assert json_data["turns"][0]["turn_number"] == 1
     assert len(json_data["reviews"]) == 1
-    assert json_data["reviews"][0]["reviewer_id"] == "lead_analyst_01"
+    assert json_data["reviews"][0]["reviewer_id"] == "usr_reviewer_01"
 
     # Test Markdown Export
     md_text = ReportExporter.export_as_markdown(test_db_session, inv.investigation_id)
@@ -154,7 +155,8 @@ def test_report_exporter_json_and_markdown(test_db_session):
     assert inv.investigation_id in md_text
     assert "Prioritize Region 'North'" in md_text
     assert "8f9a2b1c4e7d3f5a6b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a" in md_text
-    assert "lead_analyst_01" in md_text
+    assert "**Reviewer:** `usr_reviewer_01`" in md_text
+    assert "lead_analyst_01" not in md_text
 
 
 def test_report_exporter_nonexistent_raises_value_error(test_db_session):

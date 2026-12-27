@@ -6,6 +6,7 @@ from fastapi.responses import Response, JSONResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from app.core.db import get_db
+from app.core.config import SECURE_ENVIRONMENTS
 
 from app.models.business_data import Customer, Product, Order, OrderItem
 from app.models.user import User
@@ -42,7 +43,13 @@ from app.schemas.audit import AuditLogResponse
 from app.ai.provider import BaseLLMProvider, get_llm_provider
 from app.ai.orchestrator import run_investigation_loop
 from app.core.auth import verify_password, create_access_token
-from app.api.deps import get_current_user, require_roles, seed_default_users_if_needed
+from app.api.deps import (
+    get_current_user,
+    require_roles,
+    seed_default_users_if_needed,
+    is_demo_identity,
+    _resolve_request_environment,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -70,18 +77,19 @@ def health_check():
 @router.get("/api/health/ready")
 def readiness_check(db: Session = Depends(get_db)):
     """
-    Readiness check endpoint verifying database connectivity.
-    Returns HTTP 200 with readiness status, or HTTP 503 if database is unreachable.
+    Sanitized readiness check endpoint verifying database connectivity.
+    Returns HTTP 200 with readiness status, or HTTP 503 if database is unreachable,
+    without exposing internal connection details or exception tracebacks.
     """
     try:
         from sqlalchemy import text
         db.execute(text("SELECT 1"))
         return {"status": "ready", "database": "connected"}
     except Exception as exc:
-        from fastapi.responses import JSONResponse
+        logger.warning("Readiness database check failed (%s).", type(exc).__name__)
         return JSONResponse(
             status_code=503,
-            content={"status": "unhealthy", "database": "disconnected", "detail": str(exc)}
+            content={"status": "unhealthy", "database": "disconnected", "detail": "Database connectivity check failed"}
         )
 
 
@@ -94,12 +102,21 @@ def login_for_access_token(
     """
     Authenticates user credentials against database users.
     Returns a signed JWT access token and User profile upon success.
+    Predictable demo user seeding is permitted only in development mode.
     """
-    seed_default_users_if_needed(db)
-    user = db.query(User).filter(User.email == request_data.email.strip()).first()
+    env = _resolve_request_environment(request)
+    if env in ("development", "test"):
+        seed_default_users_if_needed(db, environment=env)
+
+    normalized_email = request_data.email.strip()
+    user = db.query(User).filter(func.lower(User.email) == normalized_email.lower()).first()
     client_ip = _get_client_ip(request)
 
-    if not user or not verify_password(request_data.password, user.hashed_password):
+    if (
+        not user
+        or (env in SECURE_ENVIRONMENTS and is_demo_identity(user.user_id, user.email))
+        or not verify_password(request_data.password, user.hashed_password)
+    ):
         AuditLogger.record_event(
             db=db,
             action_type="LOGIN_FAILURE",
@@ -132,8 +149,11 @@ def login_for_access_token(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    signing_secret = getattr(request.app.state, "JWT_SECRET", None)
     access_token = create_access_token(
-        data={"user_id": user.user_id, "email": user.email, "role": user.role}
+        data={"user_id": user.user_id, "email": user.email, "role": user.role},
+        secret_key=signing_secret,
+        environment=env,
     )
 
     AuditLogger.record_event(
@@ -191,9 +211,10 @@ def db_status_check(
             }
         }
     except Exception as e:
+        logger.warning("Admin db-status query failed (%s).", type(e).__name__)
         return {
             "database_connected": False,
-            "error": str(e)
+            "error": "Database status check failed"
         }
 
 
@@ -262,7 +283,8 @@ async def upload_data_source_file(
 @router.post("/api/tools/decompose", response_model=DecompositionResponse)
 def decompose_metric_change(
     request: DecompositionRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN"))
 ):
     """
     Driver Decomposition tool endpoint (Task 1).
@@ -288,7 +310,8 @@ def decompose_metric_change(
 @router.post("/api/tools/campaign-impact", response_model=CampaignImpactResponse)
 def evaluate_campaign_impact(
     request: CampaignImpactRequest,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN"))
 ):
     """
     Campaign Impact / Difference-in-Differences tool endpoint (Task 2).
@@ -309,7 +332,8 @@ def evaluate_campaign_impact(
 @router.post("/verify", response_model=VerificationResponse)
 @router.post("/api/verify", response_model=VerificationResponse)
 def verify_llm_answer(
-    request: VerificationRequest
+    request: VerificationRequest,
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN"))
 ):
     """
     Deterministic numerical answer verification endpoint (Task 3).
@@ -347,7 +371,7 @@ def ask_business_question(
         inv_record = InvestigationService.get_investigation_by_id(db=db, investigation_id=request.investigation_id)
         if not inv_record:
             raise HTTPException(status_code=404, detail=f"Investigation with ID '{request.investigation_id}' not found.")
-        if inv_record.owner_id and current_user and inv_record.owner_id != current_user.user_id and current_user.role != "ADMIN":
+        if current_user.role != "ADMIN" and inv_record.owner_id != current_user.user_id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Unauthorized: Cannot append turns to an investigation owned by another user."
@@ -380,14 +404,7 @@ def ask_business_question(
                 pass
             service = InvestigationService(db)
 
-            has_auth = bool(
-                req and (
-                    req.headers.get("Authorization") or
-                    req.headers.get("X-Veridex-Mock-User-Id") or
-                    req.headers.get("X-Veridex-Mock-Role")
-                )
-            )
-            owner_id = (current_user.user_id if (current_user and has_auth) else None) or "usr_analyst_01"
+            owner_id = current_user.user_id
             inv = service.create_investigation(
                 db=db,
                 question=request.question,
@@ -427,17 +444,18 @@ def list_investigations_history(
     status: Optional[str] = Query(default=None, description="Optional filter by investigation lifecycle status."),
     robustness_status: Optional[str] = Query(default=None, description="Optional filter by decision robustness status."),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles("ANALYST", "REVIEWER", "AUDITOR", "ADMIN"))
 ):
     """
     Retrieves lightweight investigation summaries ordered newest-first (created_at DESC).
+    ANALYST users see only investigations they own.
     """
     if limit < 1 or limit > 100:
         raise HTTPException(status_code=400, detail=f"Pagination limit must be between 1 and 100, got {limit}.")
     if offset < 0:
         raise HTTPException(status_code=400, detail=f"Pagination offset must be non-negative, got {offset}.")
 
-    owner_filter = current_user.user_id if current_user and current_user.role == "ANALYST" else None
+    owner_filter = current_user.user_id if current_user.role == "ANALYST" else None
     service = InvestigationService(db)
     try:
         records = service.list_investigations(
@@ -457,20 +475,22 @@ def list_investigations_history(
 @router.get("/api/investigations/metrics/summary", response_model=InvestigationMetricsSummary)
 def get_investigation_metrics_summary(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles("ANALYST", "REVIEWER", "AUDITOR", "ADMIN"))
 ):
     """
-    Retrieves global investigation metrics summary including investigation counts,
+    Retrieves investigation metrics summary including investigation counts,
     human review decision counts, robustness status distribution, and average execution time.
+    ANALYST users receive metrics scoped strictly to their own investigations.
     """
-    return InvestigationService.get_metrics_summary(db=db)
+    owner_filter = current_user.user_id if current_user.role == "ANALYST" else None
+    return InvestigationService.get_metrics_summary(db=db, owner_id=owner_filter)
 
 
 @router.get("/api/investigations/{investigation_id}", response_model=InvestigationDetailResponse)
 def get_investigation_detail(
     investigation_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles("ANALYST", "REVIEWER", "AUDITOR", "ADMIN"))
 ):
     """
     Retrieves complete investigation details, including reconstructed AskResponse and full audit trail.
@@ -480,7 +500,7 @@ def get_investigation_detail(
     if not record:
         raise HTTPException(status_code=404, detail=f"Investigation with ID '{investigation_id}' not found.")
 
-    if current_user and current_user.role == "ANALYST" and record.owner_id and record.owner_id != current_user.user_id:
+    if current_user.role == "ANALYST" and record.owner_id != current_user.user_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Unauthorized: Cannot view another analyst's investigation."
@@ -507,7 +527,7 @@ def reassess_investigation_robustness(
     if not record:
         raise HTTPException(status_code=404, detail=f"Investigation with ID '{investigation_id}' not found.")
 
-    if current_user and current_user.role == "ANALYST" and record.owner_id and record.owner_id != current_user.user_id:
+    if current_user.role == "ANALYST" and record.owner_id != current_user.user_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Unauthorized: Cannot reassess another user's investigation."
@@ -535,24 +555,13 @@ def review_investigation(
     review_req: InvestigationReviewCreate,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles("REVIEWER", "ADMIN"))
 ):
     """
     Records human executive review decision (APPROVED, REJECTED, FLAGGED) with reviewer notes.
-    Requires REVIEWER or ADMIN role.
+    Unconditionally requires REVIEWER or ADMIN role, derives reviewer identity strictly
+    from the authenticated current user, blocks self-review, and rejects ineligible lifecycle states.
     """
-    has_auth_headers = bool(
-        request.headers.get("Authorization") or
-        request.headers.get("X-Veridex-Mock-User-Id") or
-        request.headers.get("X-Veridex-Mock-Role")
-    )
-
-    if has_auth_headers and current_user and current_user.role not in ("REVIEWER", "ADMIN"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"User with role '{current_user.role}' is not authorized to submit reviews."
-        )
-
     st = review_req.status or review_req.review_status
     if not st:
         raise HTTPException(status_code=400, detail="Review decision status required.")
@@ -561,7 +570,7 @@ def review_investigation(
     if st_str not in ("APPROVED", "REJECTED", "FLAGGED"):
         raise HTTPException(status_code=400, detail=f"Invalid review decision '{st_str}'. Allowed decisions are APPROVED, REJECTED, FLAGGED.")
 
-    reviewer_user_id = (current_user.user_id if (current_user and has_auth_headers) else None) or review_req.reviewer_id or "usr_reviewer_01"
+    reviewer_user_id = current_user.user_id
 
     inv_rec = InvestigationService.get_investigation_by_id(db=db, investigation_id=investigation_id)
     if not inv_rec:
@@ -586,8 +595,8 @@ def review_investigation(
         AuditLogger.record_event(
             db=db,
             action_type=act_type,
-            user_id=current_user.user_id if current_user else None,
-            user_role=current_user.role if current_user else None,
+            user_id=current_user.user_id,
+            user_role=current_user.role,
             resource_id=investigation_id,
             status="SUCCESS",
             ip_address=_get_client_ip(request),
@@ -614,11 +623,22 @@ def review_investigation(
 def get_investigation_report(
     investigation_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_roles("ANALYST", "REVIEWER", "AUDITOR", "ADMIN"))
 ):
     """
     Returns structured decision intelligence report for an investigation.
+    Enforces ownership isolation for ANALYST role.
     """
+    record = InvestigationService.get_investigation_by_id(db=db, investigation_id=investigation_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Investigation '{investigation_id}' not found.")
+
+    if current_user.role == "ANALYST" and record.owner_id != current_user.user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unauthorized: Cannot view report for another analyst's investigation."
+        )
+
     service = InvestigationService(db)
     detail = service.get_investigation_detail(investigation_id)
     if detail is None:

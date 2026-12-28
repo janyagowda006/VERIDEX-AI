@@ -58,6 +58,11 @@ export {
   submitReview
 } from './review.js';
 
+// Workspace Endpoints
+export {
+  listWorkspaces
+} from './workspaces.js';
+
 // System Tools & Schema Inspection Endpoints
 export {
   getHealth,

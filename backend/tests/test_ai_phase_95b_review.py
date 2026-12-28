@@ -16,7 +16,7 @@ from app.schemas.investigation import (
 
 
 @pytest.fixture
-def client(test_db_session):
+def client(test_db_session, a1_headers):
     """
     FastAPI TestClient fixture with overridden DB session and MockLLMProvider.
     """
@@ -32,7 +32,7 @@ def client(test_db_session):
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_llm_provider] = override_get_llm_provider
 
-    with TestClient(app) as test_client:
+    with TestClient(app, headers=a1_headers(test_db_session, "REVIEWER")) as test_client:
         yield test_client
 
     app.dependency_overrides.clear()
@@ -42,7 +42,7 @@ def create_sample_completed_investigation(db_session, question="Test question?",
     """
     Helper function to create a completed persistent investigation record.
     """
-    inv = InvestigationService.create_investigation(db=db_session, question=question)
+    inv = InvestigationService.create_investigation(db=db_session, question=question, owner_id="usr_analyst_01")
     from app.ai.orchestrator import run_investigation_loop
     provider = MockLLMProvider()
     resp = run_investigation_loop(question=question, db=db_session, provider=provider, max_turns=3)
@@ -78,7 +78,7 @@ def test_approved_review_succeeds(client, test_db_session):
     data = resp.json()
     assert data["investigation_id"] == inv.investigation_id
     assert data["review_status"] == "APPROVED"
-    assert data["reviewer_id"] == "analyst_gagan"
+    assert data["reviewer_id"] == "usr_reviewer_01"
     assert "rev_" in data["review_id"]
 
 
@@ -97,7 +97,7 @@ def test_rejected_review_succeeds(client, test_db_session):
     assert resp.status_code == 200
     data = resp.json()
     assert data["review_status"] == "REJECTED"
-    assert data["reviewer_id"] == "reviewer_john"
+    assert data["reviewer_id"] == "usr_reviewer_01"
 
 
 def test_flagged_review_succeeds(client, test_db_session):
@@ -221,7 +221,7 @@ def test_in_progress_investigation_cannot_be_reviewed(client, test_db_session):
     assert "in_progress" in resp.json()["detail"].lower()
 
 
-def test_multiple_reviews_are_append_only(client, test_db_session):
+def test_multiple_reviews_are_append_only(client, test_db_session, a1_headers):
     """Verifies that submitting multiple reviews creates multiple append-only records."""
     inv = create_sample_completed_investigation(test_db_session)
 
@@ -236,7 +236,8 @@ def test_multiple_reviews_are_append_only(client, test_db_session):
     )
     assert resp1.status_code == 200
 
-    # Second review: APPROVED
+    # Second review: APPROVED by a distinct authenticated admin
+    client.headers.update(a1_headers(test_db_session, "ADMIN"))
     resp2 = client.post(
         f"/api/investigations/{inv.investigation_id}/review",
         json={
@@ -251,6 +252,8 @@ def test_multiple_reviews_are_append_only(client, test_db_session):
     assert len(reviews) == 2
     assert reviews[0].review_status == "APPROVED"  # Most recent
     assert reviews[1].review_status == "FLAGGED"
+    assert reviews[0].reviewer_id == "usr_admin_01"
+    assert reviews[1].reviewer_id == "usr_reviewer_01"
 
 
 def test_latest_review_returned_correctly(test_db_session):
@@ -258,10 +261,10 @@ def test_latest_review_returned_correctly(test_db_session):
     inv = create_sample_completed_investigation(test_db_session)
 
     req1 = InvestigationReviewCreate(review_status=InvestigationReviewStatus.FLAGGED, reviewer_id="rev_1")
-    InvestigationService.create_review(test_db_session, inv.investigation_id, req1)
+    InvestigationService.create_review(test_db_session, inv.investigation_id, req1, reviewer_user_id="usr_reviewer_01")
 
     req2 = InvestigationReviewCreate(review_status=InvestigationReviewStatus.APPROVED, reviewer_id="rev_2")
-    latest = InvestigationService.create_review(test_db_session, inv.investigation_id, req2)
+    latest = InvestigationService.create_review(test_db_session, inv.investigation_id, req2, reviewer_user_id="usr_admin_01")
 
     retrieved_latest = InvestigationService.get_latest_review(test_db_session, inv.investigation_id)
     assert retrieved_latest is not None
@@ -275,7 +278,7 @@ def test_review_count_is_correct(test_db_session):
     assert len(InvestigationService.list_reviews_for_investigation(test_db_session, inv.investigation_id)) == 0
 
     req = InvestigationReviewCreate(review_status=InvestigationReviewStatus.APPROVED, reviewer_id="rev_1")
-    InvestigationService.create_review(test_db_session, inv.investigation_id, req)
+    InvestigationService.create_review(test_db_session, inv.investigation_id, req, reviewer_user_id="usr_reviewer_01")
     assert len(InvestigationService.list_reviews_for_investigation(test_db_session, inv.investigation_id)) == 1
 
 
@@ -299,7 +302,7 @@ def test_get_investigation_detail_exposes_review_info(client, test_db_session):
     assert data["review_count"] == 1
     assert data["latest_review"] is not None
     assert data["latest_review"]["review_status"] == "APPROVED"
-    assert data["latest_review"]["reviewer_id"] == "auditor_jane"
+    assert data["latest_review"]["reviewer_id"] == "usr_reviewer_01"
 
 
 def test_original_result_json_remains_unchanged(test_db_session):
@@ -312,7 +315,7 @@ def test_original_result_json_remains_unchanged(test_db_session):
         reviewer_id="reviewer_1",
         review_notes="Notes"
     )
-    InvestigationService.create_review(test_db_session, inv.investigation_id, req)
+    InvestigationService.create_review(test_db_session, inv.investigation_id, req, reviewer_user_id="usr_reviewer_01")
 
     updated_inv = InvestigationService.get_investigation_by_id(test_db_session, inv.investigation_id)
     assert updated_inv.result_json == orig_json
@@ -328,7 +331,7 @@ def test_original_robustness_status_remains_unchanged(test_db_session):
         review_status=InvestigationReviewStatus.APPROVED,
         reviewer_id="reviewer_1"
     )
-    InvestigationService.create_review(test_db_session, inv.investigation_id, req)
+    InvestigationService.create_review(test_db_session, inv.investigation_id, req, reviewer_user_id="usr_reviewer_01")
 
     updated_inv = InvestigationService.get_investigation_by_id(test_db_session, inv.investigation_id)
     assert updated_inv.robustness_status == "SENSITIVE"
@@ -345,7 +348,7 @@ def test_review_transaction_rollback_works(test_db_session):
 
     with mock.patch.object(test_db_session, "commit", side_effect=RuntimeError("DB Commit Failure")):
         with pytest.raises(RuntimeError):
-            InvestigationService.create_review(test_db_session, inv.investigation_id, req)
+            InvestigationService.create_review(test_db_session, inv.investigation_id, req, reviewer_user_id="usr_reviewer_01")
 
     # Confirm no review persisted
     reviews = InvestigationService.list_reviews_for_investigation(test_db_session, inv.investigation_id)
@@ -361,7 +364,7 @@ def test_review_submission_never_invokes_llm(test_db_session):
     req = InvestigationReviewCreate(review_status=InvestigationReviewStatus.APPROVED, reviewer_id="analyst_1")
 
     with mock.patch("app.ai.provider.BaseLLMProvider.generate_turn") as mock_llm_gen:
-        InvestigationService.create_review(test_db_session, inv.investigation_id, req)
+        InvestigationService.create_review(test_db_session, inv.investigation_id, req, reviewer_user_id="usr_reviewer_01")
         mock_llm_gen.assert_not_called()
 
 
@@ -374,7 +377,7 @@ def test_review_submission_never_executes_analytical_sql(test_db_session):
     req = InvestigationReviewCreate(review_status=InvestigationReviewStatus.APPROVED, reviewer_id="analyst_1")
 
     with mock.patch("app.tools.sql_tool.execute_read_only_sql") as mock_sql_exec:
-        InvestigationService.create_review(test_db_session, inv.investigation_id, req)
+        InvestigationService.create_review(test_db_session, inv.investigation_id, req, reviewer_user_id="usr_reviewer_01")
         mock_sql_exec.assert_not_called()
 
 

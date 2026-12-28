@@ -92,8 +92,8 @@
     "expected_evidence_types": ["FACT", "DERIVED_FACT"],
     "expected_metrics": ["margin_percent"],
     "expected_decision_status": "STABLE",
-    "expected_recommendation": "Electronics",
-    "evaluation_notes": "Category ranking by margin."
+    "expected_recommendation": "Software",
+    "evaluation_notes": "Category ranking by margin (uses actual schema category Software, not nonexistent Electronics)."
   },
   {
     "id": "bench_09",
@@ -122,14 +122,14 @@
   {
     "id": "bench_11",
     "category": "DECISION",
-    "question": "Should we expand our marketing operations in North America or South region?",
+    "question": "Should we expand our marketing operations in North or South region?",
     "expected_tables": ["customers", "orders", "order_items"],
     "expected_columns": ["region", "quantity", "unit_price"],
     "expected_evidence_types": ["FACT", "DERIVED_FACT"],
     "expected_metrics": ["gross_revenue", "margin_percent"],
     "expected_decision_status": "STABLE",
     "expected_recommendation": "North",
-    "evaluation_notes": "Multi-candidate decision comparison."
+    "evaluation_notes": "Multi-candidate decision comparison (uses actual schema region North, not North America)."
   },
   {
     "id": "bench_12",
@@ -152,8 +152,8 @@
     "expected_evidence_types": ["FACT", "DERIVED_FACT"],
     "expected_metrics": ["margin_percent"],
     "expected_decision_status": "STABLE",
-    "expected_recommendation": "Direct Channel",
-    "evaluation_notes": "Sales channel decision analysis."
+    "expected_recommendation": "Direct",
+    "evaluation_notes": "Sales channel decision analysis (uses actual sales_channel value Direct)."
   },
   {
     "id": "bench_14",

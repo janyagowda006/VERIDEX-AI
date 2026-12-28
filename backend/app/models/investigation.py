@@ -36,6 +36,7 @@ class Investigation(Base):
     result_json = Column(Text, nullable=True)
     error_message = Column(Text, nullable=True)
     owner_id = Column(String(36), ForeignKey("users.user_id"), nullable=True, index=True)
+    workspace_id = Column(String(36), ForeignKey("workspaces.workspace_id", ondelete="SET NULL"), nullable=True, index=True)
     answer = Column(Text, nullable=True)
 
     # Structured JSON columns for lossless AskResponse reconstruction

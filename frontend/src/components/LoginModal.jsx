@@ -1,38 +1,10 @@
 import React, { useState } from 'react';
 
-const SEEDED_ACCOUNTS = [
-  {
-    role: 'ANALYST',
-    email: 'analyst@veridex.ai',
-    name: 'Alice Analyst',
-    desc: 'Runs investigations & views own query history'
-  },
-  {
-    role: 'REVIEWER',
-    email: 'reviewer@veridex.ai',
-    name: 'Bob Reviewer',
-    desc: 'Approves, rejects & flags decision recommendations'
-  },
-  {
-    role: 'AUDITOR',
-    email: 'auditor@veridex.ai',
-    name: 'Carol Auditor',
-    desc: 'Inspects compliance traces & exports reports'
-  },
-  {
-    role: 'ADMIN',
-    email: 'admin@veridex.ai',
-    name: 'Dave Admin',
-    desc: 'Full system privileges & database inspection'
-  }
-];
-
 export function LoginModal({ isOpen, onClose, onLogin, initialError = null }) {
-  const [email, setEmail] = useState('analyst@veridex.ai');
-  const [password, setPassword] = useState('password123');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(initialError);
-  const [useMock, setUseMock] = useState(false);
 
   if (!isOpen) return null;
 
@@ -52,7 +24,7 @@ export function LoginModal({ isOpen, onClose, onLogin, initialError = null }) {
     setError(null);
 
     try {
-      await onLogin(cleanEmail, password, useMock);
+      await onLogin(cleanEmail, password);
       if (onClose) onClose();
     } catch (err) {
       const msg = err.detail || err.message || 'Authentication failed. Please check credentials or backend status.';
@@ -60,12 +32,6 @@ export function LoginModal({ isOpen, onClose, onLogin, initialError = null }) {
     } finally {
       setLoading(false);
     }
-  };
-
-  const handleSelectQuickAccount = (acc) => {
-    setEmail(acc.email);
-    setPassword('password123');
-    setError(null);
   };
 
   return (
@@ -103,7 +69,7 @@ export function LoginModal({ isOpen, onClose, onLogin, initialError = null }) {
               className="form-input"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
-              placeholder="e.g. analyst@veridex.ai"
+              placeholder="name@example.com"
               disabled={loading}
               autoComplete="username"
               required
@@ -125,42 +91,6 @@ export function LoginModal({ isOpen, onClose, onLogin, initialError = null }) {
               autoComplete="current-password"
               required
             />
-          </div>
-
-          {/* Quick Seed Accounts Selector */}
-          <div className="quick-accounts-section">
-            <span className="quick-accounts-label">Select Standard Enterprise Role:</span>
-            <div className="quick-accounts-grid">
-              {SEEDED_ACCOUNTS.map((acc) => {
-                const isSelected = email === acc.email;
-                return (
-                  <button
-                    key={acc.role}
-                    type="button"
-                    className={`quick-acc-btn ${isSelected ? 'active' : ''}`}
-                    onClick={() => handleSelectQuickAccount(acc)}
-                    disabled={loading}
-                    title={acc.desc}
-                  >
-                    <span className="quick-acc-role">{acc.role}</span>
-                    <span className="quick-acc-name">{acc.name}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Offline Mock Mode Option */}
-          <div className="login-options-row">
-            <label className="checkbox-label" title="Enable mock mode for offline testing without a running backend">
-              <input
-                type="checkbox"
-                checked={useMock}
-                onChange={(e) => setUseMock(e.target.checked)}
-                disabled={loading}
-              />
-              <span className="checkbox-text">Offline Dev Mode (Mock Auth)</span>
-            </label>
           </div>
 
           {/* Submit Button */}

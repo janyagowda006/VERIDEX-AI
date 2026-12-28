@@ -1,7 +1,4 @@
 import pytest
-from fastapi.testclient import TestClient
-
-from app.main import app
 from app.schemas.evidence import EvidenceItem, EvidenceType, EvidenceSource, DerivedFactCalculation
 from app.schemas.verification import VerificationResponse, VerificationClaim
 from app.services.claim_checker import (
@@ -400,8 +397,8 @@ def test_non_claim_identifiers_not_extracted(sample_evidence_list):
 # -------------------------------------------------------------
 # 22. API Endpoint POST /verify and /api/verify
 # -------------------------------------------------------------
-def test_api_endpoint_verify(sample_evidence_list):
-    client = TestClient(app)
+def test_api_endpoint_verify(sample_evidence_list, a1_verifier_client):
+    client = a1_verifier_client
     payload = {
         "llm_text": "Karnataka contributed 60% of the decline with a delta of -600.",
         "evidence_list": [item.model_dump() for item in sample_evidence_list],
@@ -730,7 +727,7 @@ def test_rounding_tolerance_boundary():
 # -------------------------------------------------------------
 # 32. Tolerance Safety & Boundary Enforcement (Phase 4.E)
 # -------------------------------------------------------------
-def test_tolerance_safety_and_bounds():
+def test_tolerance_safety_and_bounds(a1_verifier_client):
     evidence = [
         EvidenceItem(
             evidence_id="ev_tol_safe",
@@ -773,7 +770,7 @@ def test_tolerance_safety_and_bounds():
         verify_answer("Revenue was ₹100.", evidence, tolerance=-0.01)
 
     # API Route rejection of dangerous tolerance
-    client = TestClient(app)
+    client = a1_verifier_client
     resp = client.post("/verify", json={
         "llm_text": "Revenue was ₹100.",
         "evidence_list": [item.model_dump() for item in evidence],

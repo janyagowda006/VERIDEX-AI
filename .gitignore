@@ -16,6 +16,9 @@ frontend/node_modules/
 frontend/dist/
 frontend/build/
 frontend/.app/
+frontend/playwright-report/
+frontend/test-results/
+backend-junit.xml
 
 # Environment variables
 .env

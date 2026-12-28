@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { HumanReviewPanel } from '../HumanReviewPanel.jsx';
+import { downloadInvestigationReport } from '../../api/client.js';
 import './WorkspaceView.css';
 
 /**
@@ -23,87 +24,43 @@ export function WorkspaceView({
   const [selectedEvidenceId, setSelectedEvidenceId] = useState('E-01');
   const [approvalState, setApprovalState] = useState('pending'); // 'pending' | 'approved' | 'rejected'
   const [followUpInput, setFollowUpInput] = useState('');
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState(null);
 
-  // Default prototype evidence dataset matching P["ask"]
-  const prototypeE = useMemo(() => ({
-    'E-01': {
-      t: 'FACT',
-      bc: 'b-fact',
-      title: 'Revenue by region, Q1–Q3',
-      desc: 'Total revenue per region from the orders table.',
-      sql: `<span class="k">SELECT</span> region, <span class="k">SUM</span>(revenue) <span class="k">AS</span> rev
-<span class="k">FROM</span> orders
-<span class="k">WHERE</span> quarter <span class="k">IN</span> (<span class="n">'Q1'</span>,<span class="n">'Q2'</span>,<span class="n">'Q3'</span>)
-<span class="k">GROUP BY</span> region <span class="k">ORDER BY</span> rev <span class="k">DESC</span>;`,
-      cols: ['region', 'rev'],
-      rows: [
-        ['North', '4,820,311', true],
-        ['East', '4,110,942', false],
-        ['South', '3,640,118', false],
-        ['West', '2,905,570', false]
-      ],
-      meta: [
-        ['source_type', 'sql_query'],
-        ['query_hash', 'a3f9…c21e'],
-        ['timestamp', '2026-09-30 14:12:03'],
-        ['rows', '4'],
-        ['duration', '0.6 s']
-      ],
-      lim: 'Covers Q1–Q3 only. Q4 is not yet in the data.'
-    },
-    'E-03': {
-      t: 'DERIVED FACT',
-      bc: 'b-der',
-      title: 'North margin vs regional average',
-      desc: 'Calculated from E-02 (margin by region).',
-      sql: `margin_north = <span class="n">31.4</span>
-avg_margin   = <span class="n">25.2</span>   <span style="color:var(--mu)"># mean of 4 regions</span>
-delta        = <span class="n">31.4</span> - <span class="n">25.2</span> = <span class="n">6.2</span> pts`,
-      cols: ['region', 'margin %'],
-      rows: [
-        ['North', '31.4', true],
-        ['East', '27.9', false],
-        ['South', '26.1', false],
-        ['West', '15.4', false]
-      ],
-      meta: [
-        ['source_type', 'calculation'],
-        ['depends_on', 'E-02'],
-        ['timestamp', '2026-09-30 14:12:04'],
-        ['method', 'deterministic']
-      ],
-      lim: 'Unweighted average across regions; not weighted by revenue.'
-    },
-    'E-05': {
-      t: 'INFERENCE',
-      bc: 'b-inf',
-      title: 'North as priority candidate',
-      desc: 'Reasoned from the decision ranking (E-01, E-03). Not a raw database fact.',
-      sql: `ranking (weights: rev <span class="n">0.5</span>, margin <span class="n">0.3</span>, growth <span class="n">0.2</span>)
-North <span class="n">0.90</span> &gt; East <span class="n">0.75</span> &gt; South <span class="n">0.39</span> &gt; West <span class="n">0.05</span>`,
-      cols: ['criterion', 'weight'],
-      rows: [
-        ['Revenue', '0.5', false],
-        ['Margin', '0.3', false],
-        ['Growth', '0.2', false]
-      ],
-      meta: [
-        ['source_type', 'decision_analysis'],
-        ['depends_on', 'E-01, E-03, E-04'],
-        ['timestamp', '2026-09-30 14:12:05']
-      ],
-      lim: 'Weights are configured assumptions, not observed data.'
+  const userRole = currentUser?.role || 'ANALYST';
+  const canExport = ['REVIEWER', 'AUDITOR', 'ADMIN'].includes(userRole);
+  const persistedInvId = data?.investigation_id || data?.metadata?.investigation_id || activeInvestigationId || null;
+
+  const handleExport = async (format) => {
+    if (!canExport) return;
+    if (!persistedInvId) {
+      setExportError('Cannot export report: missing persisted investigation ID.');
+      return;
     }
-  }), []);
+    setExporting(true);
+    setExportError(null);
+    try {
+      await downloadInvestigationReport(persistedInvId, format, useMock);
+    } catch (err) {
+      setExportError(err?.detail || err?.message || 'Export failed.');
+    } finally {
+      setExporting(false);
+    }
+  };
 
-  // Transform live backend evidence array into panel-compatible dictionary
+  // Remove legacy hardcoded prototypeE fixture so live views never expose fabricated evidence.
+
+  // Transform live backend evidence array strictly without merging prototype mock records or fabricating IDs
   const dynamicE = useMemo(() => {
+    const map = {};
     if (!data?.evidence || !Array.isArray(data.evidence) || data.evidence.length === 0) {
-      return prototypeE;
+      return map;
     }
-    const map = { ...prototypeE };
     data.evidence.forEach((item) => {
-      const id = item.evidence_id || `ev_${Math.random().toString(36).substring(2, 7)}`;
+      const id = typeof item?.evidence_id === 'string' && item.evidence_id.trim()
+        ? item.evidence_id.trim()
+        : null;
+      if (!id) return;
       const isFact = item.evidence_type === 'FACT';
       const isDer = item.evidence_type === 'DERIVED_FACT';
       const badgeClass = isFact ? 'b-fact' : isDer ? 'b-der' : 'b-inf';
@@ -130,10 +87,10 @@ North <span class="n">0.90</span> &gt; East <span class="n">0.75</span> &gt; Sou
         }
         meta = [
           ['source_type', item.source.source_type || 'sql_query'],
-          ['query_hash', item.source.query_hash || 'a3f9…c21e'],
-          ['timestamp', item.source.timestamp || new Date().toISOString().replace('T', ' ').substring(0, 19)],
-          ['rows', String(item.source.execution_metadata?.row_count || rows.length)],
-          ['duration', item.source.execution_metadata?.execution_time_ms ? `${(item.source.execution_metadata.execution_time_ms / 1000).toFixed(1)} s` : '0.6 s']
+          ['query_hash', item.source.query_hash || 'Unavailable'],
+          ['timestamp', item.source.timestamp || 'Unavailable'],
+          ['rows', String(item.source.execution_metadata?.row_count ?? rows.length)],
+          ['duration', typeof item.source.execution_metadata?.execution_time_ms === 'number' ? `${(item.source.execution_metadata.execution_time_ms / 1000).toFixed(2)} s` : '—']
         ];
       } else if (item.calculation) {
         sql = item.calculation.formula || `${item.calculation.formula_name}(${JSON.stringify(item.calculation.inputs)}) = ${item.calculation.output}`;
@@ -151,7 +108,7 @@ North <span class="n">0.90</span> &gt; East <span class="n">0.75</span> &gt; Sou
         rows = [['Analysis', 'Completed', true]];
         meta = [
           ['source_type', 'decision_analysis'],
-          ['timestamp', new Date().toISOString().replace('T', ' ').substring(0, 19)]
+          ['timestamp', 'Unavailable']
         ];
       }
 
@@ -168,7 +125,7 @@ North <span class="n">0.90</span> &gt; East <span class="n">0.75</span> &gt; Sou
       };
     });
     return map;
-  }, [data?.evidence, prototypeE]);
+  }, [data?.evidence]);
 
   // Select first available evidence when data loads
   useEffect(() => {
@@ -207,11 +164,11 @@ North <span class="n">0.90</span> &gt; East <span class="n">0.75</span> &gt; Sou
     }
   };
 
-  const currentEvidence = dynamicE[selectedEvidenceId] || dynamicE['E-01'] || Object.values(dynamicE)[0];
-  const questionText = data?.question || 'What region should we prioritize for Q4?';
-  const answerHeading = data?.answer ? (data.answer.split('\n')[0] || data.answer) : 'Prioritize North for Q4.';
-  const answerBody = data?.answer || 'North has the highest revenue and margin of the four regions and stays first when the weighting is changed. East is the closest alternative.';
-  const invIdDisplay = data?.investigation_id || data?.metadata?.investigation_id || activeInvestigationId || 'inv_0142';
+  const currentEvidence = dynamicE[selectedEvidenceId] || Object.values(dynamicE)[0] || null;
+  const questionText = data?.question || 'No active investigation question';
+  const answerHeading = data?.answer ? (data.answer.split('\n')[0] || data.answer) : 'No investigation response yet';
+  const answerBody = data?.answer || 'Submit an analytical question to generate evidence-backed findings from the authenticated backend.';
+  const invIdDisplay = data?.investigation_id || data?.metadata?.investigation_id || activeInvestigationId || 'unsaved';
 
   // Navigation rail steps
   const steps = [
@@ -256,11 +213,35 @@ North <span class="n">0.90</span> &gt; East <span class="n">0.75</span> &gt; Sou
 
           {/* Main Flow Content */}
           <div className="workspace-mc">
-            {/* Breadcrumb */}
-            <div className="crumb">
-              <span>Investigations / {invIdDisplay}</span>
-              <span>{activeTurnNumber > 1 ? `Turn ${activeTurnNumber}` : 'Today'}</span>
+            {/* Breadcrumb & Live Report Export Controls */}
+            <div className="crumb" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <span>Investigations / {invIdDisplay} {activeTurnNumber > 1 ? `· Turn ${activeTurnNumber}` : ''}</span>
+              <div className="export-btn-group" role="group" aria-label="Export investigation audit report">
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  disabled={exporting || !canExport || !persistedInvId}
+                  title={!canExport ? 'Export requires REVIEWER, AUDITOR, or ADMIN role' : (!persistedInvId ? 'Missing persisted investigation ID' : 'Export JSON audit report')}
+                  onClick={() => handleExport('json')}
+                >
+                  Export JSON
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  disabled={exporting || !canExport || !persistedInvId}
+                  title={!canExport ? 'Export requires REVIEWER, AUDITOR, or ADMIN role' : (!persistedInvId ? 'Missing persisted investigation ID' : 'Export Markdown audit report')}
+                  onClick={() => handleExport('markdown')}
+                >
+                  Export Markdown
+                </button>
+              </div>
             </div>
+            {exportError && (
+              <div className="review-message message-error" role="alert" style={{ marginBottom: '12px' }}>
+                {exportError}
+              </div>
+            )}
 
             {/* Question Card */}
             <div className="card qbox" id="s-q">
@@ -282,10 +263,10 @@ North <span class="n">0.90</span> &gt; East <span class="n">0.75</span> &gt; Sou
                 <span className="chk">{loading ? '⏳' : '✓'}</span>
                 <b>{loading ? 'Executing investigation loop…' : 'Investigation complete'}</b>
                 <span style={{ color: 'var(--mu)' }}>
-                  {data?.tool_calls ? `${data.tool_calls.length} tool calls` : '6 tool calls'}
+                  {Array.isArray(data?.tool_calls) ? `${data.tool_calls.length} tool call(s)` : '0 tool calls'}
                 </span>
                 <span className="r">
-                  {data?.metadata?.execution_time_ms ? `${(data.metadata.execution_time_ms / 1000).toFixed(1)} s` : '3.4 s'} ▾
+                  {typeof data?.metadata?.execution_time_ms === 'number' ? `${(data.metadata.execution_time_ms / 1000).toFixed(2)} s` : '—'} ▾
                 </span>
               </summary>
               <div className="tl">
@@ -293,7 +274,7 @@ North <span class="n">0.90</span> &gt; East <span class="n">0.75</span> &gt; Sou
                   data.tool_calls.map((tc, idx) => {
                     const isSuccess = tc.result?.status !== 'ERROR';
                     const durMs = tc.result?.metadata?.execution_time_ms;
-                    const durSec = durMs ? `${(durMs / 1000).toFixed(1)}s` : '0.2s';
+                    const durSec = typeof durMs === 'number' ? `${(durMs / 1000).toFixed(2)}s` : '—';
                     const evId = tc.result?.metadata?.produced_evidence_id || tc.result?.evidence_id;
                     const argSummary = tc.arguments?.summary || tc.arguments?.metric || (tc.arguments?.sql ? tc.arguments.sql.substring(0, 40) + '…' : JSON.stringify(tc.arguments));
 
@@ -579,7 +560,7 @@ North <span class="n">0.90</span> &gt; East <span class="n">0.75</span> &gt; Sou
                 reviewCount={data?.review_count || 0}
                 useMock={useMock}
                 currentUser={currentUser}
-                ownerId={data?.owner_id || 'usr_analyst_01'}
+                ownerId={data?.owner_id || data?.metadata?.owner_id || null}
               />
             </div>
 
@@ -622,6 +603,15 @@ North <span class="n">0.90</span> &gt; East <span class="n">0.75</span> &gt; Sou
 
       {/* Right Sticky Evidence Panel (420px) */}
       <aside className="workspace-evidence-panel" id="panel" aria-label="Evidence Provenance Panel">
+        {!currentEvidence ? (
+          <div className="blk">
+            <div className="ph">
+              <span className="cap">Evidence</span>
+            </div>
+            <p className="desc">No verified evidence is attached to the current investigation yet.</p>
+          </div>
+        ) : (
+        <>
         <div className="ph">
           <span className="cap">Evidence · {selectedEvidenceId}</span>
           <span className={`badge ${currentEvidence.bc}`}>{currentEvidence.t}</span>
@@ -636,7 +626,7 @@ North <span class="n">0.90</span> &gt; East <span class="n">0.75</span> &gt; Sou
 
         <div className="blk">
           <div className="cap">{currentEvidence.t === 'FACT' ? 'SQL Query' : 'Calculation / Expression'}</div>
-          <pre dangerouslySetInnerHTML={{ __html: currentEvidence.sql || 'N/A' }} />
+          <pre>{currentEvidence.sql || 'N/A'}</pre>
         </div>
 
         <div className="blk">
@@ -685,7 +675,7 @@ North <span class="n">0.90</span> &gt; East <span class="n">0.75</span> &gt; Sou
             className="btn"
             onClick={() => {
               if (currentEvidence.sql) {
-                navigator.clipboard?.writeText(currentEvidence.sql.replace(/<[^>]+>/g, ''));
+                navigator.clipboard?.writeText(currentEvidence.sql);
               }
             }}
           >
@@ -699,6 +689,8 @@ North <span class="n">0.90</span> &gt; East <span class="n">0.75</span> &gt; Sou
             Open in Evidence Explorer
           </button>
         </div>
+        </>
+        )}
       </aside>
     </div>
   );

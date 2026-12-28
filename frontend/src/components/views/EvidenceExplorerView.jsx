@@ -325,11 +325,11 @@ export function EvidenceExplorerView({
                   <span>source_type</span>
                   <span>{activeItem.source?.source_type || (activeItem.calculation ? 'deterministic_calc' : 'decision_engine')}</span>
                   <span>query_hash</span>
-                  <span className="hash-code">{activeItem.source?.query_hash?.substring(0, 16) || '8f9a2b1c4e7d3f5a'}...</span>
+                  <span className="hash-code">{activeItem.source?.query_hash ? `${activeItem.source.query_hash.substring(0, 16)}...` : 'Unavailable'}</span>
                   <span>mode</span>
                   <span>read-only (AST enforced)</span>
                   <span>execution_time</span>
-                  <span>{activeItem.source?.execution_metadata?.execution_time_ms || 14.2} ms</span>
+                  <span>{typeof activeItem.source?.execution_metadata?.execution_time_ms === 'number' ? `${activeItem.source.execution_metadata.execution_time_ms} ms` : 'Unavailable'}</span>
                 </div>
               </div>
 

@@ -9,8 +9,21 @@ from typing import List, Tuple, Dict, Any, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy import text, inspect
 from app.models.business_data import Customer, Product, Order, OrderItem
+from app.models.dataset import DatasetRegistry
 
 ALLOWED_EXTENSIONS = {".csv", ".xlsx", ".xls"}
+ALLOWED_MIME_TYPES = {
+    ".csv": {"text/csv", "application/csv", "text/plain", "application/vnd.ms-excel", "application/octet-stream"},
+    ".xlsx": {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/octet-stream",
+        "application/zip",
+    },
+    ".xls": {"application/vnd.ms-excel", "application/octet-stream"},
+}
+CSV_ENCODINGS = ("utf-8-sig", "utf-8", "latin-1")
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+SAFE_UPLOADED_TABLE_RE = re.compile(r"^uploaded_[a-z0-9_]{1,54}$")
 MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB limit
 
 
@@ -240,18 +253,80 @@ def ingest_csv_to_db(data_dir: str, db: Session) -> dict:
     }
 
 
+def _neutralize_formula_cells(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Neutralizes spreadsheet formula injection prefixes on string/object values
+    without altering numeric, boolean, or datetime columns.
+    """
+    for col in df.columns:
+        if pd.api.types.is_string_dtype(df[col]) or df[col].dtype == object:
+            df[col] = df[col].map(
+                lambda v: f"'{v}" if isinstance(v, str) and v.startswith(FORMULA_PREFIXES) else v
+            )
+    return df
+
+
+def _sanitize_dataframe_columns(df: pd.DataFrame) -> List[str]:
+    raw_columns = list(df.columns)
+    seen_cols = set()
+    sanitized_cols: List[str] = []
+    for idx, col in enumerate(raw_columns):
+        col_clean = sanitize_identifier(col, default_prefix=f"col_{idx + 1}")
+        unique_col = col_clean
+        dup_counter = 1
+        while unique_col in seen_cols:
+            unique_col = f"{col_clean}_{dup_counter}"
+            dup_counter += 1
+        seen_cols.add(unique_col)
+        sanitized_cols.append(unique_col)
+    df.columns = sanitized_cols
+    return sanitized_cols
+
+
+def _parse_csv_with_encoding_fallback(file_bytes: bytes) -> pd.DataFrame:
+    last_err: Optional[Exception] = None
+    for enc in CSV_ENCODINGS:
+        try:
+            text_data = file_bytes.decode(enc)
+            return pd.read_csv(io.StringIO(text_data))
+        except UnicodeDecodeError as ude:
+            last_err = ude
+            continue
+    raise ValueError(f"Failed to decode CSV file using supported encodings ({', '.join(CSV_ENCODINGS)}): {last_err}")
+
+
+def _make_unique_uploaded_table_name(base_name: str, suffix: Optional[str] = None) -> str:
+    token = uuid.uuid4().hex[:12]
+    stem = f"{base_name}_{suffix}" if suffix else base_name
+    clean_base = sanitize_identifier(stem, default_prefix="dataset")[:40]
+    return f"uploaded_{clean_base}_{token}"[:63]
+
+
+def _drop_table_safely(bind, table_name: str) -> None:
+    """Drops an uploaded table ONLY if its name matches the strict uploaded_* pattern."""
+    if not SAFE_UPLOADED_TABLE_RE.fullmatch(table_name):
+        raise ValueError("Refusing to drop non-uploaded or invalid table identifier.")
+    with bind.begin() as conn:
+        conn.execute(text(f'DROP TABLE IF EXISTS "{table_name}"'))
+
+
 def process_uploaded_dataset(
     file_bytes: bytes,
     filename: str,
-    db: Session
+    db: Session,
+    *,
+    workspace_id: Optional[str] = None,
+    owner_id: Optional[str] = None,
+    content_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Processes a dynamic user file upload (.csv, .xlsx, .xls) and ingests it into database.
-    - Validates file extension and size limits.
-    - Parses CSV/Excel with Pandas.
-    - Normalizes and sanitizes column and table names to prevent SQL injection.
-    - Loads dataset into target database table via SQLAlchemy bind.
-    - Returns structured metadata response.
+    - Validates extension, MIME type, and 25 MB size limit.
+    - Supports UTF-8 fallback decoding for CSV and multi-sheet ingestion for Excel (.xlsx).
+    - Neutralizes spreadsheet formula injection on string values only.
+    - Uses collision-resistant table names with if_exists='fail' (never overwrites tables).
+    - Atomically registers DatasetRegistry row(s) when workspace_id and owner_id are provided;
+      rolls back and drops newly created tables on failure.
     """
     if not file_bytes:
         raise ValueError("Uploaded file content is empty.")
@@ -263,68 +338,181 @@ def process_uploaded_dataset(
     ext_lower = ext.lower()
 
     if ext_lower not in ALLOWED_EXTENSIONS:
-        raise ValueError(f"Unsupported file extension '{ext}'. Supported formats are: {', '.join(sorted(ALLOWED_EXTENSIONS))}.")
+        raise ValueError(
+            f"Unsupported file extension '{ext}'. Supported formats are: {', '.join(sorted(ALLOWED_EXTENSIONS))}."
+        )
 
-    # Generate unique dataset ID and safe table name
-    dataset_id = f"ds_{uuid.uuid4().hex[:12]}"
-    clean_base = sanitize_identifier(base_name, default_prefix="dataset")
-    table_name = f"uploaded_{clean_base}_{dataset_id[:8]}"
+    if content_type:
+        norm_mime = content_type.split(";")[0].strip().lower()
+        if norm_mime and norm_mime not in ALLOWED_MIME_TYPES.get(ext_lower, set()):
+            raise ValueError(f"Unsupported MIME type '{norm_mime}' for {ext_lower} upload.")
 
-    # Parse file using Pandas
+    # Parse file into list of (sheet_name_or_none, DataFrame)
+    parsed_sheets: List[Tuple[Optional[str], pd.DataFrame]] = []
     try:
-        buffer = io.BytesIO(file_bytes)
         if ext_lower == ".csv":
-            df = pd.read_csv(buffer)
-        elif ext_lower in [".xlsx", ".xls"]:
-            df = pd.read_excel(buffer)
-        else:
-            raise ValueError(f"Unsupported format '{ext_lower}'.")
+            df = _parse_csv_with_encoding_fallback(file_bytes)
+            parsed_sheets.append((None, df))
+        elif ext_lower in (".xlsx", ".xls"):
+            buffer = io.BytesIO(file_bytes)
+            sheet_map = pd.read_excel(buffer, sheet_name=None)
+            if isinstance(sheet_map, dict):
+                for sheet_name, sdf in sheet_map.items():
+                    if sdf is not None and not sdf.empty:
+                        parsed_sheets.append((str(sheet_name)[:128], sdf))
+            elif sheet_map is not None and not sheet_map.empty:
+                parsed_sheets.append((None, sheet_map))
+    except ValueError:
+        raise
     except Exception as parse_err:
         raise ValueError(f"Failed to parse uploaded {ext_lower.upper()} file: {str(parse_err)}")
 
-    if df.empty:
+    non_empty_sheets = [(s_name, sdf) for s_name, sdf in parsed_sheets if not sdf.empty]
+    if not non_empty_sheets:
         raise ValueError("Uploaded dataset contains zero rows of data.")
 
-    # Column normalization & deduplication
-    raw_columns = list(df.columns)
-    seen_cols = set()
-    sanitized_cols = []
-
-    for idx, col in enumerate(raw_columns):
-        col_clean = sanitize_identifier(col, default_prefix=f"col_{idx + 1}")
-        unique_col = col_clean
-        dup_counter = 1
-        while unique_col in seen_cols:
-            unique_col = f"{col_clean}_{dup_counter}"
-            dup_counter += 1
-        seen_cols.add(unique_col)
-        sanitized_cols.append(unique_col)
-
-    df.columns = sanitized_cols
-
-    # Save to database
+    fmt = ext_lower.replace(".", "")
     bind = db.get_bind()
+    created_tables: List[str] = []
+    results: List[Dict[str, Any]] = []
+    is_multi = len(non_empty_sheets) > 1
+
     try:
-        df.to_sql(
-            name=table_name,
-            con=bind,
-            if_exists="replace",
-            index=False
-        )
+        for s_name, sdf in non_empty_sheets:
+            df_clean = sdf.copy()
+            sanitized_cols = _sanitize_dataframe_columns(df_clean)
+            df_clean = _neutralize_formula_cells(df_clean)
+
+            dataset_id = f"ds_{uuid.uuid4().hex[:12]}"
+            table_name = _make_unique_uploaded_table_name(base_name, s_name if is_multi else None)
+            if not SAFE_UPLOADED_TABLE_RE.fullmatch(table_name):
+                raise ValueError("Generated invalid table identifier.")
+
+            df_clean.to_sql(
+                name=table_name,
+                con=bind,
+                if_exists="fail",
+                index=False,
+            )
+            created_tables.append(table_name)
+
+            row_count = int(len(df_clean))
+            column_count = int(len(sanitized_cols))
+
+            if workspace_id and owner_id:
+                db.add(
+                    DatasetRegistry(
+                        dataset_id=dataset_id,
+                        workspace_id=workspace_id,
+                        owner_id=owner_id,
+                        table_name=table_name,
+                        filename=filename,
+                        sheet_name=s_name,
+                        format=fmt,
+                        row_count=row_count,
+                        column_count=column_count,
+                        columns_json=sanitized_cols,
+                    )
+                )
+
+            results.append({
+                "dataset_id": dataset_id,
+                "filename": filename,
+                "format": fmt,
+                "table_name": table_name,
+                "columns": sanitized_cols,
+                "row_count": row_count,
+                "column_count": column_count,
+                "sheet_name": s_name,
+                "workspace_id": workspace_id,
+                "status": "loaded",
+                "message": (
+                    f"Dataset '{filename}' successfully ingested into table '{table_name}' "
+                    f"with {row_count} rows and {column_count} columns."
+                ),
+            })
+
         db.commit()
     except Exception as db_err:
         db.rollback()
-        raise ValueError(f"Database ingestion error for table '{table_name}': {str(db_err)}")
+        for tbl in created_tables:
+            try:
+                _drop_table_safely(bind, tbl)
+            except Exception:
+                pass
+        raise ValueError(f"Database ingestion error: {type(db_err).__name__}")
 
-    row_count = len(df)
+    primary = dict(results[0])
+    primary["sheets"] = results if is_multi else []
+    if is_multi:
+        primary["message"] = (
+            f"Workbook '{filename}' ingested {len(results)} non-empty sheet(s) into workspace."
+        )
+    return primary
 
-    return {
-        "dataset_id": dataset_id,
-        "filename": filename,
-        "format": ext_lower.replace(".", ""),
-        "table_name": table_name,
-        "columns": sanitized_cols,
-        "row_count": row_count,
-        "status": "loaded",
-        "message": f"Dataset '{filename}' successfully ingested into table '{table_name}' with {row_count} rows and {len(sanitized_cols)} columns."
-    }
+
+def list_workspace_datasets(db: Session, workspace_id: str) -> List[Dict[str, Any]]:
+    """Lists all persisted DatasetRegistry entries scoped strictly to workspace_id."""
+    records = (
+        db.query(DatasetRegistry)
+        .filter(DatasetRegistry.workspace_id == workspace_id)
+        .order_by(DatasetRegistry.created_at.desc())
+        .all()
+    )
+    return [
+        {
+            "dataset_id": rec.dataset_id,
+            "workspace_id": rec.workspace_id,
+            "owner_id": rec.owner_id,
+            "table_name": rec.table_name,
+            "filename": rec.filename,
+            "sheet_name": rec.sheet_name,
+            "format": rec.format,
+            "row_count": rec.row_count,
+            "column_count": rec.column_count,
+            "columns": list(rec.columns_json or []),
+            "created_at": rec.created_at.isoformat() if rec.created_at else None,
+        }
+        for rec in records
+    ]
+
+
+def delete_dataset(
+    db: Session,
+    dataset_id: str,
+    workspace_id: str,
+    actor_user_id: str,
+    actor_role: str,
+) -> Dict[str, Any]:
+    """
+    Atomically deletes a workspace-scoped dataset registry entry and drops its uploaded table.
+    Enforces workspace membership and owner (or ADMIN) authorization.
+    """
+    rec = (
+        db.query(DatasetRegistry)
+        .filter(
+            DatasetRegistry.dataset_id == dataset_id,
+            DatasetRegistry.workspace_id == workspace_id,
+        )
+        .first()
+    )
+    if not rec:
+        raise LookupError(f"Dataset '{dataset_id}' not found in active workspace.")
+
+    if actor_role != "ADMIN" and rec.owner_id != actor_user_id:
+        raise PermissionError("Unauthorized: Cannot delete a dataset owned by another user.")
+
+    table_name = rec.table_name
+    if not SAFE_UPLOADED_TABLE_RE.fullmatch(table_name):
+        raise ValueError("Refusing to drop invalid or protected table.")
+
+    bind = db.get_bind()
+    try:
+        db.delete(rec)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    _drop_table_safely(bind, table_name)
+    return {"status": "deleted", "dataset_id": dataset_id, "table_name": table_name}

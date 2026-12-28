@@ -10,7 +10,8 @@ from app.schemas.decision import DecisionAnalysis, Recommendation, RobustnessChe
 
 def test_numeric_decision_data_produces_deterministic_10_percent_scenarios():
     """
-    Verifies that _evaluate_orchestrated_robustness generates -10% and +10% scenarios
+    Verifies that _evaluate_orchestrated_robustness generates non-circular J4
+    sensitivity scenarios (targeted leader shock and leave-one-out exclusion)
     for numeric query data without error.
     """
     engine = RobustnessEngine()
@@ -28,8 +29,8 @@ def test_numeric_decision_data_produces_deterministic_10_percent_scenarios():
     assert isinstance(check, RobustnessCheck)
     assert len(check.alternate_scenarios) == 2
     sc_names = [sc.scenario_name for sc in check.alternate_scenarios]
-    assert "gross_revenue_minus_10_percent" in sc_names
-    assert "gross_revenue_plus_10_percent" in sc_names
+    assert "targeted_leader_shock_10pct" in sc_names
+    assert "exclude_largest_contributor" in sc_names
 
 
 def test_baseline_data_is_not_mutated_during_scenario_generation():
@@ -189,12 +190,20 @@ def test_orchestration_loop_injects_robustness_context(test_db_session):
     Verifies end-to-end orchestration loop runs multi-scenario robustness assessment
     and populates AskResponse.analysis and metadata correctly.
     """
+    from app.schemas.authorization import AuthorizedDataContext
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
     provider = MockLLMProvider()
     response = run_investigation_loop(
         question="What is our gross revenue by region?",
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=ctx
     )
 
     assert response.success is True

@@ -3,7 +3,15 @@ from unittest.mock import patch, MagicMock
 from sqlalchemy.orm import Session
 
 from app.schemas.ai import AskResponse, ToolCallRecord
+from app.schemas.authorization import AuthorizedDataContext
 from app.schemas.evidence import EvidenceItem, EvidenceType
+
+TEST_CORE_AUTH_CONTEXT = AuthorizedDataContext(
+    workspace_id="ws_test",
+    user_id="usr_test",
+    allowed_tables=("customers", "products", "orders", "order_items"),
+    core_tables_enabled=True,
+)
 from app.tools.registry import ToolRegistry, ToolExecutionResult
 from app.ai.provider import MockLLMProvider, ModelResponse, ToolCallRequest
 from app.ai.orchestrator import run_investigation_loop
@@ -62,7 +70,7 @@ def test_orchestration_sql_tool(test_db_session):
     Verifies SQL question selects and executes sql_query tool (Phase 12: A).
     """
     provider = MockLLMProvider()
-    res = run_investigation_loop("What were our sales last month?", test_db_session, provider, max_turns=3)
+    res = run_investigation_loop("What were our sales last month?", test_db_session, provider, max_turns=3, auth_context=TEST_CORE_AUTH_CONTEXT)
 
     assert res.success is True
     assert len(res.tool_calls) >= 1
@@ -157,7 +165,7 @@ def test_orchestration_claim_verification_integration(test_db_session):
         )
     ]
     provider = MockLLMProvider(custom_responses=responses)
-    res = run_investigation_loop("Claim check integration test", test_db_session, provider, max_turns=3)
+    res = run_investigation_loop("Claim check integration test", test_db_session, provider, max_turns=3, auth_context=TEST_CORE_AUTH_CONTEXT)
 
     assert res.success is True
     assert len(res.claims) >= 1

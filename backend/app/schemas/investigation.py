@@ -69,6 +69,7 @@ class InvestigationSummary(BaseModel):
     review_status: str = Field(default="PENDING", description="Current human review state.")
     top_finding: Optional[str] = Field(default=None, description="Short summary or leading finding.")
     owner_id: Optional[str] = Field(None, description="Owner user identifier.")
+    workspace_id: Optional[str] = Field(None, description="Owning workspace identifier.")
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -87,7 +88,11 @@ class InvestigationReviewCreate(BaseModel):
     """
     review_status: Optional[ReviewDecision] = Field(None, description="Review decision (APPROVED, REJECTED, FLAGGED).")
     status: Optional[ReviewDecision] = Field(None, description="Alternative field for review decision (APPROVED, REJECTED, FLAGGED).")
-    reviewer_id: Optional[str] = Field(None, description="Identity of human reviewer.")
+    reviewer_id: Optional[str] = Field(
+        None,
+        deprecated=True,
+        description="DEPRECATED & IGNORED for security: server always derives reviewer identity from authenticated current_user.user_id."
+    )
     reviewer_notes: Optional[str] = Field(None, max_length=2000, description="Optional reviewer notes.")
     review_notes: Optional[str] = Field(None, max_length=2000, description="Alternative field for reviewer notes.")
 
@@ -218,6 +223,7 @@ class InvestigationDetailResponse(BaseModel):
     evidence_count: int = Field(default=0, description="Total evidence items collected.")
     claims_count: int = Field(default=0, description="Total claims generated.")
     owner_id: Optional[str] = Field(None, description="Owner user identifier.")
+    workspace_id: Optional[str] = Field(None, description="Owning workspace identifier.")
 
     model_config = ConfigDict(from_attributes=True)
 

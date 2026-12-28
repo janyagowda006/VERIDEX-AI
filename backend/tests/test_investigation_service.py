@@ -272,10 +272,10 @@ def test_get_metrics_summary_aggregation_and_deltas(test_db_session):
     InvestigationService.update_investigation_success(test_db_session, inv2.investigation_id, resp2, execution_time_ms=200.0)
 
     rev_data1 = InvestigationReviewCreate(review_status=InvestigationReviewStatus.FLAGGED, reviewer_id="user1", review_notes="Needs check")
-    InvestigationService.create_review(test_db_session, inv2.investigation_id, rev_data1)
+    InvestigationService.create_review(test_db_session, inv2.investigation_id, rev_data1, reviewer_user_id="usr_reviewer_01")
 
     rev_data2 = InvestigationReviewCreate(review_status=InvestigationReviewStatus.APPROVED, reviewer_id="user2", review_notes="Approved now")
-    InvestigationService.create_review(test_db_session, inv2.investigation_id, rev_data2)
+    InvestigationService.create_review(test_db_session, inv2.investigation_id, rev_data2, reviewer_user_id="usr_admin_01")
 
     inv3 = InvestigationService.create_investigation(test_db_session, question="Metrics Delta Q3")
     InvestigationService.update_investigation_failure(test_db_session, inv3.investigation_id, "Error", execution_time_ms=300.0)
@@ -385,6 +385,7 @@ def test_review_approved(test_db_session):
         investigation_id=inv.investigation_id,
         review_decision=ReviewDecision.APPROVED,
         reviewer_notes="Approved by CFO",
+        reviewer_user_id="usr_reviewer_01",
         db=test_db_session
     )
     assert updated.review_status == "APPROVED"

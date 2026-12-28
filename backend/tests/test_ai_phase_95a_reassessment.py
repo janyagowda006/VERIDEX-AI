@@ -23,7 +23,7 @@ from app.schemas.decision import RobustnessCheck
 
 
 @pytest.fixture
-def client(test_db_session):
+def client(test_db_session, a1_headers):
     """
     FastAPI TestClient with overridden get_db and get_llm_provider dependencies using in-memory SQLite.
     """
@@ -39,7 +39,7 @@ def client(test_db_session):
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_llm_provider] = override_get_llm_provider
 
-    with TestClient(app) as test_client:
+    with TestClient(app, headers=a1_headers(test_db_session, "ANALYST")) as test_client:
         yield test_client
 
     app.dependency_overrides.clear()
@@ -65,8 +65,8 @@ def test_default_compatibility_preserves_10_percent_shift():
     assert isinstance(check, RobustnessCheck)
     assert len(check.alternate_scenarios) == 2
     sc_names = [sc.scenario_name for sc in check.alternate_scenarios]
-    assert "gross_revenue_minus_10_percent" in sc_names
-    assert "gross_revenue_plus_10_percent" in sc_names
+    assert "targeted_leader_shock_10pct" in sc_names
+    assert "exclude_largest_contributor" in sc_names
 
 
 def test_custom_scenario_shift_percentages():
@@ -90,9 +90,8 @@ def test_custom_scenario_shift_percentages():
         assert isinstance(check, RobustnessCheck)
         assert len(check.alternate_scenarios) == 2
         sc_names = [sc.scenario_name for sc in check.alternate_scenarios]
-        shift_int = int(shift_pct) if shift_pct.is_integer() else shift_pct
-        assert f"sales_minus_{shift_int}_percent" in sc_names
-        assert f"sales_plus_{shift_int}_percent" in sc_names
+        assert f"targeted_leader_shock_{shift_pct:g}pct" in sc_names
+        assert "exclude_largest_contributor" in sc_names
 
 
 def test_reassessment_validation_rejects_invalid_percentages():
@@ -155,10 +154,11 @@ def test_reassessment_classifications_stable_sensitive_insufficient():
     """
     engine = RobustnessEngine()
 
-    # Wide margin data -> STABLE under 2% shift (less than 5% threshold)
+    # Balanced non-concentrated data -> STABLE under 2% targeted shock (no >=50% concentration)
     wide_data = [
-        {"candidate": "Option A", "score": 1000.0},
-        {"candidate": "Option B", "score": 100.0}
+        {"candidate": "Option A", "score": 400.0},
+        {"candidate": "Option B", "score": 350.0},
+        {"candidate": "Option C", "score": 250.0},
     ]
     stable_check = _evaluate_orchestrated_robustness(
         robustness_engine=engine,
@@ -204,11 +204,19 @@ def test_investigation_service_reassess_valid_missing_and_insufficient(test_db_s
     )
 
     from app.ai.orchestrator import run_investigation_loop
+    from app.schemas.authorization import AuthorizedDataContext
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
     resp = run_investigation_loop(
         question=question,
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=ctx
     )
 
     InvestigationService.update_investigation_success(
@@ -308,11 +316,19 @@ def test_architectural_boundary_reassessment_never_invokes_llm_or_sql(test_db_se
     )
 
     from app.ai.orchestrator import run_investigation_loop
+    from app.schemas.authorization import AuthorizedDataContext
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
     resp = run_investigation_loop(
         question=question,
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=ctx
     )
 
     InvestigationService.update_investigation_success(

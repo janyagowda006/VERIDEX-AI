@@ -4,110 +4,78 @@ import {
   getMe as apiGetMe,
   logout as apiLogout,
   getAuthToken,
-  getAuthUser,
-  setAuthUser,
-  clearAuthToken,
   subscribeAuthChange
 } from '../api/client.js';
 
 export const AuthContext = createContext(null);
 
 export function AuthProvider({ children }) {
-  const [currentUser, setCurrentUserState] = useState(() => getAuthUser());
-  const [token, setTokenState] = useState(() => getAuthToken());
+  // Cached identity is never sufficient to enter the authenticated workspace.
+  const [currentUser, setCurrentUserState] = useState(null);
+  const [token, setTokenState] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [authError, setAuthError] = useState(null);
 
-  // Synchronize state when token or user changes externally
   useEffect(() => {
     const unsubscribe = subscribeAuthChange((user, newToken) => {
-      setCurrentUserState(user);
-      setTokenState(newToken);
+      // Notifications may invalidate a session, but only login/getMe can admit one.
+      if (!user || !newToken) {
+        setCurrentUserState(null);
+        setTokenState(null);
+      }
     });
     return unsubscribe;
   }, []);
 
-  // Check and validate active token on mount
   useEffect(() => {
-    let isMounted = true;
+    const controller = new AbortController();
+
+    const handleUnauthorizedEvent = () => {
+      setCurrentUserState(null);
+      setTokenState(null);
+      setAuthError('Your session has expired. Please sign in again.');
+    };
+    window.addEventListener('veridex:unauthorized', handleUnauthorizedEvent);
 
     async function initializeAuth() {
-      const existingToken = getAuthToken();
-      if (!existingToken) {
-        if (isMounted) {
-          setCurrentUserState(null);
-          setIsLoading(false);
-        }
-        return;
-      }
-
       try {
-        const user = await apiGetMe(false);
-        if (isMounted) {
-          if (user) {
-            setCurrentUserState(user);
-            setAuthUser(user);
-          } else {
-            clearAuthToken();
-            setCurrentUserState(null);
-            setTokenState(null);
-          }
+        const user = await apiGetMe(false, undefined, controller.signal);
+        if (!controller.signal.aborted && user && getAuthToken()) {
+          setCurrentUserState(user);
+          setTokenState(getAuthToken());
         }
-      } catch (err) {
-        if (isMounted) {
-          // If 401 or network error on mount
-          if (err.status === 401) {
-            clearAuthToken();
-            setCurrentUserState(null);
-            setTokenState(null);
-          } else {
-            // Keep cached user if offline temporarily
-            const cached = getAuthUser();
-            if (cached) setCurrentUserState(cached);
-          }
+      } catch {
+        // getMe invalidates the current session on verification failure.
+        if (!controller.signal.aborted) {
+          setCurrentUserState(null);
+          setTokenState(null);
+          setAuthError('Unable to verify your session. Please sign in again.');
         }
       } finally {
-        if (isMounted) {
-          setIsLoading(false);
-        }
+        if (!controller.signal.aborted) setIsLoading(false);
       }
     }
 
     initializeAuth();
-
-    // Listen for unauthorized 401 events
-    const handleUnauthorizedEvent = () => {
-      if (isMounted) {
-        clearAuthToken();
-        setCurrentUserState(null);
-        setTokenState(null);
-        setAuthError('Your session has expired. Please sign in again.');
-      }
-    };
-
-    window.addEventListener('veridex:unauthorized', handleUnauthorizedEvent);
     return () => {
-      isMounted = false;
+      controller.abort();
       window.removeEventListener('veridex:unauthorized', handleUnauthorizedEvent);
     };
   }, []);
 
   const login = useCallback(async (email, password, useMock = false) => {
     setAuthError(null);
-    setIsLoading(true);
     try {
       const response = await apiLogin(email, password, useMock);
-      const user = response?.user || null;
-      const newToken = response?.access_token || null;
-      setCurrentUserState(user);
-      setTokenState(newToken);
+      if (getAuthToken() !== response.access_token) {
+        throw new Error('Authentication session changed. Please sign in again.');
+      }
+      setCurrentUserState(response.user);
+      setTokenState(response.access_token);
       return response;
     } catch (err) {
-      const msg = err.detail || err.message || 'Authentication failed. Please verify your credentials.';
-      setAuthError(msg);
+      setAuthError(err.detail || err.message || 'Authentication failed. Please verify your credentials.');
       throw err;
-    } finally {
-      setIsLoading(false);
     }
   }, []);
 
@@ -119,14 +87,17 @@ export function AuthProvider({ children }) {
   }, []);
 
   const refreshUser = useCallback(async () => {
+    const existingToken = getAuthToken();
     try {
       const user = await apiGetMe(false);
-      if (user) {
+      if (user && existingToken && getAuthToken() === existingToken) {
         setCurrentUserState(user);
-        setAuthUser(user);
+        setTokenState(existingToken);
+        return user;
       }
-      return user;
+      return null;
     } catch {
+      // A failed verification cannot restore a cached identity.
       return null;
     }
   }, []);

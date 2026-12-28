@@ -9,7 +9,6 @@ from app.services.evidence_calculations import EvidenceCalculator
 from app.ai.orchestrator import run_investigation_loop, _build_claims_and_evidence
 from app.ai.provider import MockLLMProvider, get_llm_provider
 
-client = TestClient(app)
 
 
 def test_fact_evidence_creation_from_sql_result():
@@ -58,10 +57,12 @@ def test_inference_evidence_classification():
     inf_items = [ev for ev in evidence if ev.evidence_type == EvidenceType.INFERENCE]
     inf_claims = [c for c in claims if c.evidence_type == EvidenceType.INFERENCE]
 
-    assert len(inf_items) == 1
+    # J2.1: Never fabricate synthetic ev_inf_* EvidenceItem records.
+    assert len(inf_items) == 0
     assert len(inf_claims) == 1
-    assert inf_items[0].evidence_type == EvidenceType.INFERENCE
-    assert "qualitative" in inf_items[0].description.lower() or "interpretation" in inf_items[0].description.lower()
+    assert inf_claims[0].evidence_ids == []
+    assert inf_claims[0].is_supported is False
+    assert "qualitative" in inf_claims[0].claim_text.lower() or "interpretation" in inf_claims[0].claim_text.lower()
 
 
 def test_query_hash_preservation():
@@ -258,10 +259,16 @@ def test_unsupported_claim_handling():
 
 
 def test_claim_to_evidence_mapping():
+    from app.schemas.evidence import EvidenceSource
     fact_ev = EvidenceItem(
         evidence_id="ev_fact_10",
         evidence_type=EvidenceType.FACT,
-        description="Factual sales data"
+        description="Factual sales data",
+        source=EvidenceSource(
+            query_hash="hash_10",
+            sql="SELECT region FROM customers",
+            timestamp="2026-12-27T00:00:00Z",
+        ),
     )
     claims, evidence = _build_claims_and_evidence("Observed data shows sales growth", [fact_ev])
     assert len(claims) == 1
@@ -270,8 +277,14 @@ def test_claim_to_evidence_mapping():
 
 
 def test_multiple_evidence_items_single_claim():
-    ev1 = EvidenceItem(evidence_id="ev_fact_1", evidence_type=EvidenceType.FACT, description="Fact 1")
-    ev2 = EvidenceItem(evidence_id="ev_fact_2", evidence_type=EvidenceType.FACT, description="Fact 2")
+    from app.schemas.evidence import EvidenceSource
+    src = EvidenceSource(
+        query_hash="hash_multi",
+        sql="SELECT region FROM customers",
+        timestamp="2026-12-27T00:00:00Z",
+    )
+    ev1 = EvidenceItem(evidence_id="ev_fact_1", evidence_type=EvidenceType.FACT, description="Fact 1", source=src)
+    ev2 = EvidenceItem(evidence_id="ev_fact_2", evidence_type=EvidenceType.FACT, description="Fact 2", source=src)
     claims, evidence = _build_claims_and_evidence("Data compiled from queries", [ev1, ev2])
 
     fact_claim = claims[0]
@@ -280,12 +293,20 @@ def test_multiple_evidence_items_single_claim():
 
 
 def test_evidence_from_multiple_sql_queries(test_db_session):
+    from app.schemas.authorization import AuthorizedDataContext
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
     provider = MockLLMProvider()
     res = run_investigation_loop(
         question="What is our gross revenue by region?",
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=ctx
     )
     assert res.success is True
     assert len(res.evidence) > 0
@@ -330,10 +351,11 @@ def test_phase_4_orchestrator_compatibility(test_db_session):
     assert res.question == "Show top products"
 
 
-def test_ask_endpoint_evidence_response(test_db_session):
+def test_ask_endpoint_evidence_response(test_db_session, a1_headers):
     app.dependency_overrides[get_db] = lambda: test_db_session
     app.dependency_overrides[get_llm_provider] = lambda: MockLLMProvider()
 
+    client = TestClient(app, headers=a1_headers(test_db_session))
     try:
         response = client.post(
             "/api/ask",

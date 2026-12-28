@@ -1,14 +1,26 @@
 import pytest
+from app.schemas.authorization import AuthorizedDataContext
 from app.schemas.sql_tool import SQLQueryRequest
 from app.tools.sql_tool import validate_sql_safety, execute_read_only_sql
 from app.services.schema_introspection import get_database_schema
 
 
+TEST_CORE_AUTH_CONTEXT = AuthorizedDataContext(
+    workspace_id="ws_test",
+    user_id="usr_test",
+    allowed_tables=("customers", "products", "orders", "order_items"),
+    core_tables_enabled=True,
+)
+
+
 def test_validate_sql_safety_valid():
     """
-    Verifies valid SELECT statements pass safety validation.
+    Verifies valid SELECT statements pass safety validation with authorized C4 context.
     """
-    valid, err_type, err_msg = validate_sql_safety("SELECT * FROM customers WHERE region = 'North'")
+    valid, err_type, err_msg = validate_sql_safety(
+        "SELECT * FROM customers WHERE region = 'North'",
+        auth_context=TEST_CORE_AUTH_CONTEXT,
+    )
     assert valid is True
     assert err_type is None
     assert err_msg is None
@@ -49,7 +61,7 @@ def test_execute_read_only_sql_select(test_db_session):
     Verifies execution of a valid SELECT query against the test database.
     """
     req = SQLQueryRequest(sql="SELECT customer_id, customer_name, region FROM customers ORDER BY customer_id LIMIT 5")
-    res = execute_read_only_sql(test_db_session, req)
+    res = execute_read_only_sql(test_db_session, req, auth_context=TEST_CORE_AUTH_CONTEXT)
 
     assert res.success is True
     assert res.row_count == 5
@@ -65,7 +77,7 @@ def test_execute_read_only_sql_aggregation(test_db_session):
     Verifies execution of an aggregation query (COUNT, GROUP BY).
     """
     req = SQLQueryRequest(sql="SELECT region, COUNT(customer_id) AS total_cust FROM customers GROUP BY region")
-    res = execute_read_only_sql(test_db_session, req)
+    res = execute_read_only_sql(test_db_session, req, auth_context=TEST_CORE_AUTH_CONTEXT)
 
     assert res.success is True
     assert res.row_count == 4  # 4 regions
@@ -92,7 +104,7 @@ def test_execute_read_only_sql_relational_join(test_db_session):
     ORDER BY total_revenue DESC
     """
     req = SQLQueryRequest(sql=sql, max_rows=50)
-    res = execute_read_only_sql(test_db_session, req)
+    res = execute_read_only_sql(test_db_session, req, auth_context=TEST_CORE_AUTH_CONTEXT)
 
     assert res.success is True
     assert res.row_count > 0
@@ -107,7 +119,7 @@ def test_execute_read_only_sql_limit_enforcement(test_db_session):
     Verifies that requests returning more rows than max_rows are truncated and flagged appropriately.
     """
     req = SQLQueryRequest(sql="SELECT * FROM orders", max_rows=10)
-    res = execute_read_only_sql(test_db_session, req)
+    res = execute_read_only_sql(test_db_session, req, auth_context=TEST_CORE_AUTH_CONTEXT)
 
     assert res.success is True
     assert res.row_count == 10
@@ -117,21 +129,33 @@ def test_execute_read_only_sql_limit_enforcement(test_db_session):
 
 def test_execute_read_only_sql_unknown_identifier(test_db_session):
     """
-    Verifies execution of a query referencing a non-existent table returns UNKNOWN_IDENTIFIER error.
+    Verifies execution of an authorized table name missing in DB returns sanitized UNKNOWN_IDENTIFIER error,
+    while an unauthorized table name returns UNAUTHORIZED_TABLE.
     """
+    unauth_req = SQLQueryRequest(sql="SELECT * FROM non_existent_table")
+    unauth_res = execute_read_only_sql(test_db_session, unauth_req, auth_context=TEST_CORE_AUTH_CONTEXT)
+    assert unauth_res.success is False
+    assert unauth_res.error_type == "UNAUTHORIZED_TABLE"
+
+    missing_ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("non_existent_table",),
+        core_tables_enabled=False,
+    )
     req = SQLQueryRequest(sql="SELECT * FROM non_existent_table")
-    res = execute_read_only_sql(test_db_session, req)
+    res = execute_read_only_sql(test_db_session, req, auth_context=missing_ctx)
 
     assert res.success is False
     assert res.error_type == "UNKNOWN_IDENTIFIER"
-    assert "non_existent_table" in res.error_message.lower() or "error" in res.error_message.lower()
+    assert "does not exist" in res.error_message.lower() or "error" in res.error_message.lower()
 
 
 def test_schema_introspection(test_db_session):
     """
     Verifies get_database_schema returns accurate table names, columns, primary keys, and foreign keys.
     """
-    schema = get_database_schema(test_db_session)
+    schema = get_database_schema(test_db_session, auth_context=TEST_CORE_AUTH_CONTEXT)
     table_names = [t.name for t in schema.tables]
 
     assert "customers" in table_names

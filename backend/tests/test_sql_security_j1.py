@@ -828,15 +828,23 @@ def test_j1_schema_introspection_fails_closed_and_filters_fks(test_db_session):
         assert get_database_schema(test_db_session, auth_context=_core_ctx()).tables == []
 
 
-def test_j1_sql_and_schema_routes_enforce_c4_and_preserve_max_rows(test_db_session):
+def test_j1_sql_and_schema_routes_enforce_c4_and_preserve_max_rows(test_db_session, a1_headers):
     from fastapi.testclient import TestClient
     from app.api.deps import get_authorized_data_context
     from app.core.db import get_db
     from app.main import app
 
     app.dependency_overrides[get_db] = lambda: test_db_session
+    auth_headers = a1_headers(test_db_session, role="ANALYST")
     try:
-        with TestClient(app) as client:
+        with TestClient(app) as unauth_client:
+            unauth_resp = unauth_client.post(
+                "/api/tools/sql-query",
+                json={"sql": "SELECT customer_id FROM customers LIMIT 5", "max_rows": 5},
+            )
+            assert unauth_resp.status_code == 401
+
+        with TestClient(app, headers=auth_headers) as client:
             # Default fail-closed C4 dependency denies SQL even with forged body fields
             denied = client.post(
                 "/api/tools/sql-query",

@@ -1,0 +1,290 @@
+name: VERIDEX-AI V2 CI Quality Gates
+
+on:
+  push:
+    branches:
+      - v2/platform
+      - v2/intelligence
+      - v2/integration
+  pull_request:
+    branches:
+      - main
+      - v2/integration
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHON_VERSION: "3.12"
+  NODE_VERSION: "20"
+
+jobs:
+  backend:
+    name: Backend Tests & PostgreSQL Migrations
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: veridex_ci
+          POSTGRES_USER: veridex_ci
+          POSTGRES_PASSWORD: ci_only_ephemeral_password_change_not_prod
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U veridex_ci -d veridex_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      ENVIRONMENT: development
+      ALLOW_DEV_DEMO_SEED: "true"
+      ALLOW_DEV_MOCK_AUTH: "false"
+      LLM_PROVIDER: mock
+      DATABASE_URL: postgresql+psycopg2://veridex_ci:ci_only_ephemeral_password_change_not_prod@127.0.0.1:5432/veridex_ci
+      JWT_SECRET: ${{ secrets.CI_JWT_SECRET }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Provide ephemeral JWT secret if CI secret is unset
+        run: |
+          if [ -z "$JWT_SECRET" ]; then
+            echo "JWT_SECRET=$(python -c 'import secrets; print(secrets.token_urlsafe(48))')" >> "$GITHUB_ENV"
+          fi
+
+      - name: Validate Alembic migrations on PostgreSQL 16
+        working-directory: backend
+        run: |
+          alembic upgrade head
+          alembic current
+
+      - name: Run full backend pytest suite
+        run: |
+          pytest backend -q --tb=short --junitxml=backend-junit.xml
+
+      - name: Run async httpx integration suite
+        run: |
+          pytest backend/tests/test_a10_async_http_integration.py -v --tb=short
+
+      - name: Upload backend test report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-junit
+          path: backend-junit.xml
+
+  frontend:
+    name: Frontend Tests, Lint & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend unit/contract tests
+        run: npm test
+
+      - name: Run Oxlint
+        run: npm run lint
+
+      - name: Run production Vite build
+        run: npm run build
+
+  security-audit:
+    name: Dependency Security Audits
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Run pip-audit on backend dependencies
+        run: |
+          python -m pip install --upgrade pip pip-audit
+          pip-audit -r backend/requirements.txt
+
+      - name: Set up Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Run npm audit (high/critical) on frontend dependencies
+        working-directory: frontend
+        run: npm audit --audit-level=high
+
+  docker:
+    name: Docker Image Build & Readiness Validation
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: veridex_docker
+          POSTGRES_USER: veridex_docker
+          POSTGRES_PASSWORD: docker_only_ephemeral_password_change_not_prod
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U veridex_docker -d veridex_docker"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build backend Docker image (Python 3.12)
+        run: docker build -t veridex-backend:ci ./backend
+
+      - name: Smoke test backend container migrations, /health and /ready
+        run: |
+          CI_JWT="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          DB_URL="postgresql+psycopg2://veridex_docker:docker_only_ephemeral_password_change_not_prod@127.0.0.1:5432/veridex_docker"
+          docker run --rm --network host \
+            -e ENVIRONMENT=development \
+            -e DATABASE_URL="$DB_URL" \
+            -e JWT_SECRET="$CI_JWT" \
+            -e LLM_PROVIDER=mock \
+            veridex-backend:ci alembic upgrade head
+          docker run -d --name veridex-be-smoke --network host \
+            -e PORT=18000 \
+            -e ENVIRONMENT=development \
+            -e DATABASE_URL="$DB_URL" \
+            -e JWT_SECRET="$CI_JWT" \
+            -e LLM_PROVIDER=mock \
+            veridex-backend:ci
+          trap 'docker logs veridex-be-smoke; docker rm -f veridex-be-smoke' EXIT
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:18000/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18000/health >/dev/null
+          curl -fsS http://127.0.0.1:18000/ready >/dev/null
+
+      - name: Build frontend Docker image (Nginx SPA)
+        run: docker build -t veridex-frontend:ci --build-arg VITE_API_BASE_URL=http://127.0.0.1:8000 ./frontend
+
+      - name: Smoke test frontend Nginx SPA fallback
+        run: |
+          docker run -d --name veridex-fe-smoke -p 18080:80 veridex-frontend:ci
+          trap 'docker rm -f veridex-fe-smoke' EXIT
+          sleep 2
+          curl -fsS http://127.0.0.1:18080/ >/dev/null
+          curl -fsS http://127.0.0.1:18080/investigations/deep-link | grep -qi "<!doctype html"
+
+  e2e:
+    name: Playwright Browser E2E (PostgreSQL + FastAPI + Built Frontend)
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: veridex_e2e
+          POSTGRES_USER: veridex_e2e
+          POSTGRES_PASSWORD: e2e_only_ephemeral_password_change_not_prod
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U veridex_e2e -d veridex_e2e"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CI: "true"
+      ENVIRONMENT: development
+      ALLOW_DEV_DEMO_SEED: "true"
+      ALLOW_DEV_MOCK_AUTH: "false"
+      LLM_PROVIDER: mock
+      E2E_DATABASE_URL: postgresql+psycopg2://veridex_e2e:e2e_only_ephemeral_password_change_not_prod@127.0.0.1:5432/veridex_e2e
+      E2E_API_BASE_URL: http://127.0.0.1:8000
+      E2E_BASE_URL: http://127.0.0.1:4173
+      FRONTEND_ORIGIN: http://127.0.0.1:4173,http://localhost:4173
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+
+      - name: Set up Node ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies & Playwright Chromium
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Build production frontend bundle
+        working-directory: frontend
+        run: npm run build
+
+      - name: Run Playwright E2E suite
+        working-directory: frontend
+        env:
+          E2E_PYTHON_BIN: python
+          JWT_SECRET: ${{ secrets.CI_JWT_SECRET }}
+        run: |
+          if [ -z "$JWT_SECRET" ]; then
+            export JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')"
+          fi
+          npx playwright test
+
+      - name: Upload Playwright report & traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            frontend/playwright-report/
+            frontend/test-results/
+          retention-days: 14

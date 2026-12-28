@@ -48,7 +48,7 @@ export function InvestigationDetailView({
     }
   };
 
-  const invId = data?.metadata?.investigation_id || data?.investigation_id || 'inv_active';
+  const invId = data?.metadata?.investigation_id || data?.investigation_id || null;
   const toolCalls = data?.tool_calls || [];
   const claims = data?.claims || [];
   const evidence = data?.evidence || [];
@@ -57,12 +57,17 @@ export function InvestigationDetailView({
   const rankings = analysis?.rankings || [];
   const derivedEv = evidence.filter((e) => (e.evidence_type || '').toUpperCase() === 'DERIVED_FACT');
 
-  const robustnessStatus = robustness?.status || data?.metadata?.robustness_status || 'STABLE';
+  const robustnessStatus = robustness?.status || data?.metadata?.robustness_status || 'INSUFFICIENT_EVIDENCE';
   const robustnessBadgeClass = robustnessStatus === 'STABLE' ? 'b-ok' : robustnessStatus === 'SENSITIVE' ? 'b-warn' : 'b-neu';
   const robustnessLabel = robustnessStatus === 'STABLE' ? '✓ Stable' : robustnessStatus === 'SENSITIVE' ? '◐ Sensitive' : '○ Insufficient';
 
-  const executionTimeMs = data.execution_time_ms ?? (toolCalls.reduce((acc, t) => acc + (t.result?.metadata?.execution_time_ms || 14.2), 0));
-  const totalDuration = (executionTimeMs / 1000).toFixed(2);
+  const toolDurations = toolCalls
+    .map((t) => t.result?.metadata?.execution_time_ms)
+    .filter((v) => typeof v === 'number' && Number.isFinite(v));
+  const executionTimeMs = typeof data.execution_time_ms === 'number' && Number.isFinite(data.execution_time_ms)
+    ? data.execution_time_ms
+    : (toolDurations.length > 0 ? toolDurations.reduce((acc, v) => acc + v, 0) : null);
+  const totalDuration = executionTimeMs !== null ? (executionTimeMs / 1000).toFixed(2) : '—';
 
   const formatTimestamp = (iso) => {
     if (!iso) return 'Recent Investigation';
@@ -84,6 +89,10 @@ export function InvestigationDetailView({
   const formattedTimestamp = formatTimestamp(data.created_at || data.metadata?.created_at || data.metadata?.timestamp);
 
   const handleExport = async (format) => {
+    if (!invId) {
+      setExportError('Cannot export report: missing persisted investigation ID.');
+      return;
+    }
     setExporting(true);
     setExportError(null);
     try {
@@ -110,7 +119,7 @@ export function InvestigationDetailView({
               History
             </button>
             <span className="crumb-sep">/</span>
-            <span className="crumb-context">{invId}</span>
+            <span className="crumb-context">{invId || 'unsaved investigation'}</span>
           </div>
 
           {/* Header Row */}
@@ -193,7 +202,9 @@ export function InvestigationDetailView({
                             {call.result?.description || call.arguments?.query || 'safe read-only execution'}
                           </span>
                           <span className="step-duration-text">
-                            {((call.result?.metadata?.execution_time_ms || 14.2) / 1000).toFixed(2)}s
+                            {typeof call.result?.metadata?.execution_time_ms === 'number'
+                              ? `${(call.result.metadata.execution_time_ms / 1000).toFixed(2)}s`
+                              : '—'}
                           </span>
                         </div>
                         {isFailed && (
@@ -208,7 +219,7 @@ export function InvestigationDetailView({
                             <pre className="drawer-code-pre"><code>{call.result.sql}</code></pre>
                             <div className="drawer-meta-grid" style={{ marginTop: '8px' }}>
                               <span>query_hash</span>
-                              <span className="hash-code">{call.result.metadata?.query_hash?.substring(0, 16) || '8f9a2b1c4e7d3f5a'}...</span>
+                              <span className="hash-code">{call.result.metadata?.query_hash ? `${call.result.metadata.query_hash.substring(0, 16)}...` : 'Unavailable'}</span>
                               <span>mode</span>
                               <span>read-only (SQLGlot AST verified)</span>
                               <span>rows_returned</span>
@@ -247,7 +258,7 @@ export function InvestigationDetailView({
                       </div>
                       <span className="map-arrow" aria-hidden="true">→</span>
                       <div className="evidence-bubble">
-                        {(claim.evidence_ids || ['ev_fact_1']).map((eid) => (
+                        {Array.isArray(claim.evidence_ids) && claim.evidence_ids.length > 0 ? claim.evidence_ids.map((eid) => (
                           <button
                             key={eid}
                             type="button"
@@ -259,7 +270,9 @@ export function InvestigationDetailView({
                           >
                             {eid}
                           </button>
-                        ))}
+                        )) : (
+                          <span className="summary-desc">Evidence IDs unavailable</span>
+                        )}
                       </div>
                     </div>
                   );
@@ -425,7 +438,7 @@ export function InvestigationDetailView({
             </summary>
             <div className="detail-accordion-body" style={{ padding: 0 }}>
               <HumanReviewPanel
-                key={invId}
+                key={invId || 'no_investigation'}
                 investigationId={invId}
                 investigationStatus={
                   data.status || (robustnessStatus === 'SENSITIVE' ? 'REQUIRES_REVIEW' : 'COMPLETED')
@@ -434,7 +447,7 @@ export function InvestigationDetailView({
                 reviewCount={data.review_count || 0}
                 useMock={useMock}
                 currentUser={currentUser}
-                ownerId={data.owner_id || data.metadata?.owner_id || 'usr_analyst_01'}
+                ownerId={data.owner_id || data.metadata?.owner_id || null}
               />
             </div>
           </details>

@@ -23,7 +23,7 @@ from app.schemas.decision import RobustnessCheck
 
 
 @pytest.fixture
-def client(test_db_session):
+def client(test_db_session, a1_headers):
     """
     FastAPI TestClient with overridden get_db and get_llm_provider dependencies using in-memory SQLite.
     """
@@ -39,7 +39,7 @@ def client(test_db_session):
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_llm_provider] = override_get_llm_provider
 
-    with TestClient(app) as test_client:
+    with TestClient(app, headers=a1_headers(test_db_session, "ANALYST")) as test_client:
         yield test_client
 
     app.dependency_overrides.clear()

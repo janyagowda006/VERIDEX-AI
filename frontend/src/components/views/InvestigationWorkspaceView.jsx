@@ -48,9 +48,13 @@ function InvestigationRail({ activeSections = {}, onScrollTo }) {
  * Prototype-aligned Tool-Call Execution Trace Card showing tool timings and collapsible SQL details.
  */
 function ToolTraceCard({ toolCalls = [], loading = false }) {
-  const totalCount = toolCalls.length || 6;
-  const executionMs = toolCalls.reduce((acc, t) => acc + (t.result?.metadata?.execution_time_ms || 14.2), 0);
-  const durationSec = (executionMs / 1000).toFixed(1);
+  const totalCount = toolCalls.length;
+  const timedDurations = toolCalls
+    .map((t) => t.result?.metadata?.execution_time_ms)
+    .filter((v) => typeof v === 'number' && Number.isFinite(v));
+  const durationSec = timedDurations.length > 0
+    ? `${(timedDurations.reduce((acc, v) => acc + v, 0) / 1000).toFixed(2)} s`
+    : '—';
 
   return (
     <details className="card trace-card" id="s-inv" open>
@@ -58,14 +62,17 @@ function ToolTraceCard({ toolCalls = [], loading = false }) {
         <span className="trace-chk" aria-hidden="true">{loading ? '⏳' : '✓'}</span>
         <strong>{loading ? 'Executing pipeline...' : 'Investigation complete'}</strong>
         <span className="trace-meta-count">{totalCount} tool calls</span>
-        <span className="trace-meta-duration">{durationSec} s ▾</span>
+        <span className="trace-meta-duration">{durationSec} ▾</span>
       </summary>
 
       <div className="trace-timeline-body">
         {toolCalls.length > 0 ? (
           toolCalls.map((call, idx) => {
             const toolName = call.tool_name || 'run_sql_query';
-            const duration = ((call.result?.metadata?.execution_time_ms || 14.2) / 1000).toFixed(1);
+            const callMs = call.result?.metadata?.execution_time_ms;
+            const duration = typeof callMs === 'number' && Number.isFinite(callMs)
+              ? `${(callMs / 1000).toFixed(2)}s`
+              : '—';
             const sqlText = call.result?.sql || call.arguments?.sql || call.arguments?.query || null;
 
             return (
@@ -75,7 +82,7 @@ function ToolTraceCard({ toolCalls = [], loading = false }) {
                 <span className="trace-desc">
                   {call.result?.description || call.arguments?.query || 'safe read-only execution'}
                 </span>
-                <span className="trace-step-duration">{duration}s</span>
+                <span className="trace-step-duration">{duration}</span>
 
                 {sqlText && (
                   <details className="trace-sql-details">
@@ -87,38 +94,11 @@ function ToolTraceCard({ toolCalls = [], loading = false }) {
             );
           })
         ) : (
-          <>
-            <div className="trace-step-item">
-              <span className="trace-chk-sm" aria-hidden="true">✓</span>
-              <code className="trace-code">inspect_schema</code>
-              <span className="trace-desc">orders, regions, customers</span>
-              <span className="trace-step-duration">0.2s</span>
-            </div>
-            <div className="trace-step-item">
-              <span className="trace-chk-sm" aria-hidden="true">✓</span>
-              <code className="trace-code">run_sql</code>
-              <span className="trace-desc">revenue by region</span>
-              <span className="trace-step-duration">0.6s</span>
-            </div>
-            <div className="trace-step-item">
-              <span className="trace-chk-sm" aria-hidden="true">✓</span>
-              <code className="trace-code">calculate_derived</code>
-              <span className="trace-desc">margin vs regional average</span>
-              <span className="trace-step-duration">0.1s</span>
-            </div>
-            <div className="trace-step-item">
-              <span className="trace-chk-sm" aria-hidden="true">✓</span>
-              <code className="trace-code">evaluate_decision</code>
-              <span className="trace-desc">criteria and candidate ranking</span>
-              <span className="trace-step-duration">0.3s</span>
-            </div>
-            <div className="trace-step-item">
-              <span className="trace-chk-sm" aria-hidden="true">✓</span>
-              <code className="trace-code">check_robustness</code>
-              <span className="trace-desc">alternate scenario perturbation tests</span>
-              <span className="trace-step-duration">0.4s</span>
-            </div>
-          </>
+          <div className="trace-step-item">
+            <span className="trace-desc">
+              {loading ? 'Awaiting tool execution trace...' : 'No tool calls recorded for this investigation.'}
+            </span>
+          </div>
         )}
       </div>
     </details>
@@ -220,9 +200,9 @@ function RightEvidenceInspector({ evidenceItem, onClose, onNavigate }) {
           <span>source_type</span>
           <span>{evidenceItem.source?.source_type || 'sql_query'}</span>
           <span>query_hash</span>
-          <span className="hash-code">{evidenceItem.source?.query_hash?.substring(0, 12) || 'a3f9c21e...'}</span>
+          <span className="hash-code">{evidenceItem.source?.query_hash ? `${evidenceItem.source.query_hash.substring(0, 12)}...` : 'Unavailable'}</span>
           <span>timestamp</span>
-          <span>{evidenceItem.source?.timestamp ? new Date(evidenceItem.source.timestamp).toLocaleString() : '2026-09-30 14:12:03'}</span>
+          <span>{evidenceItem.source?.timestamp ? new Date(evidenceItem.source.timestamp).toLocaleString() : 'Unavailable'}</span>
           <span>mode</span>
           <span>read-only (enforced)</span>
         </div>
@@ -268,8 +248,7 @@ export function InvestigationWorkspaceView({
   onRunInvestigation,
   loading = false,
   error = null,
-  useMock = true,
-  onToggleMock,
+  useMock = false,
   selectedEvidenceId,
   onSelectEvidence,
   currentUser,
@@ -324,8 +303,6 @@ export function InvestigationWorkspaceView({
         <QuestionInput
           onSubmit={(q) => onRunInvestigation(q, useMock, false)}
           loading={loading}
-          useMock={useMock}
-          onToggleMock={onToggleMock}
           activeInvestigationId={activeInvestigationId}
           turnCount={turns.length}
           onStartNew={onNewInvestigation}
@@ -497,9 +474,9 @@ export function InvestigationWorkspaceView({
             {data.analysis?.robustness && (
               <section className="investigation-step" aria-label="Robustness Assessment Details">
                 <RobustnessCard
-                  key={data?.metadata?.investigation_id || "inv_active"}
+                  key={data?.metadata?.investigation_id || data?.investigation_id || 'no_investigation'}
                   robustness={data.analysis.robustness}
-                  investigationId={data?.metadata?.investigation_id || "inv_active"}
+                  investigationId={data?.metadata?.investigation_id || data?.investigation_id || null}
                   selectedEvidenceId={selectedEvidenceId}
                   onSelectEvidence={(id) => {
                     if (onSelectEvidence) onSelectEvidence(id);
@@ -513,8 +490,8 @@ export function InvestigationWorkspaceView({
             {/* Human-in-the-Loop Audit & Review */}
             <div id="s-ap">
               <HumanReviewPanel
-                key={data?.metadata?.investigation_id || "inv_active"}
-                investigationId={data?.metadata?.investigation_id || "inv_active"}
+                key={data?.metadata?.investigation_id || data?.investigation_id || 'no_investigation'}
+                investigationId={data?.metadata?.investigation_id || data?.investigation_id || null}
                 investigationStatus={
                   data?.status || (
                     data?.metadata?.robustness_status === 'SENSITIVE' || data?.analysis?.robustness?.status === 'SENSITIVE'
@@ -526,7 +503,7 @@ export function InvestigationWorkspaceView({
                 reviewCount={data?.review_count || 0}
                 useMock={useMock}
                 currentUser={currentUser}
-                ownerId={data?.owner_id || data?.metadata?.owner_id || "usr_analyst_01"}
+                ownerId={data?.owner_id || data?.metadata?.owner_id || null}
               />
             </div>
 

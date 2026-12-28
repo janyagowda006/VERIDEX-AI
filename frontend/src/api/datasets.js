@@ -30,10 +30,10 @@ export async function uploadDataset(file, metadata = {}, signal = null) {
     throw new Error('Unsupported file format. Please upload a .csv or .xlsx spreadsheet.');
   }
 
-  // Max 50MB safety limit
-  const maxBytes = 50 * 1024 * 1024;
+  // Max 25MB safety limit aligned with backend MAX_FILE_SIZE_BYTES
+  const maxBytes = 25 * 1024 * 1024;
   if (file.size > maxBytes) {
-    throw new Error('File exceeds maximum upload size of 50 MB.');
+    throw new Error('File exceeds maximum upload size of 25 MB.');
   }
 
   const formData = new FormData();
@@ -70,10 +70,14 @@ export async function listConnectedSources(signal = null) {
     return [];
   }
 
-  return Object.entries(schema.tables).map(([tableName, tableDetails]) => ({
+  const entries = Array.isArray(schema.tables)
+    ? schema.tables.map((t) => [t.name, t])
+    : Object.entries(schema.tables);
+
+  return entries.map(([tableName, tableDetails]) => ({
     name: tableName,
     type: 'Relational Database Table',
-    columns: Array.isArray(tableDetails.columns)
+    columns: Array.isArray(tableDetails?.columns)
       ? tableDetails.columns.map((c) => (typeof c === 'string' ? c : c.name || JSON.stringify(c)))
       : [],
     rowCount: schema.table_row_counts?.[tableName] ?? 0,

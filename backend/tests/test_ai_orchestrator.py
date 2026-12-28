@@ -13,14 +13,21 @@ from app.ai.provider import BaseLLMProvider, MockLLMProvider, GeminiProvider, Mo
 from app.ai.orchestrator import run_investigation_loop, _build_claims_and_evidence, _clean_text_tags, _format_prior_turns_context
 from app.services.schema_introspection import get_database_schema
 
-client = TestClient(app)
 
 
 def test_system_prompt_rendering(test_db_session):
     """
     Verifies system prompt formatting and schema context injection.
     """
-    schema = get_database_schema(test_db_session)
+    from app.schemas.authorization import AuthorizedDataContext
+
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
+    schema = get_database_schema(test_db_session, auth_context=ctx)
     formatted_text = format_schema_for_prompt(schema)
 
     assert "Table: customers" in formatted_text
@@ -60,13 +67,14 @@ def test_mock_provider_orchestration_flow(test_db_session):
     assert "evidence" in res.answer.lower() or "completed" in res.answer.lower()
 
 
-def test_mock_provider_via_ask_endpoint(test_db_session):
+def test_mock_provider_via_ask_endpoint(test_db_session, a1_headers):
     """
     Tests POST /api/ask endpoint using MockLLMProvider and overridden DB & LLM provider dependencies.
     """
     app.dependency_overrides[get_db] = lambda: test_db_session
     app.dependency_overrides[get_llm_provider] = lambda: MockLLMProvider()
 
+    client = TestClient(app, headers=a1_headers(test_db_session))
     try:
         response = client.post(
             "/api/ask",

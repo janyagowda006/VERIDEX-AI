@@ -9,7 +9,6 @@ from app.services.evidence_calculations import EvidenceCalculator
 from app.ai.orchestrator import run_investigation_loop, _build_claims_and_evidence
 from app.ai.provider import MockLLMProvider, get_llm_provider
 
-client = TestClient(app)
 
 
 def test_fact_evidence_creation_from_sql_result():
@@ -330,10 +329,11 @@ def test_phase_4_orchestrator_compatibility(test_db_session):
     assert res.question == "Show top products"
 
 
-def test_ask_endpoint_evidence_response(test_db_session):
+def test_ask_endpoint_evidence_response(test_db_session, a1_headers):
     app.dependency_overrides[get_db] = lambda: test_db_session
     app.dependency_overrides[get_llm_provider] = lambda: MockLLMProvider()
 
+    client = TestClient(app, headers=a1_headers(test_db_session))
     try:
         response = client.post(
             "/api/ask",

@@ -11,13 +11,13 @@ from app.schemas.investigation import ReviewDecision
 
 
 @pytest.fixture
-def client(test_db_session):
+def client(test_db_session, a1_headers):
     """
     TestClient with overridden database session and mock LLM provider.
     """
     app.dependency_overrides[get_db] = lambda: test_db_session
     app.dependency_overrides[get_llm_provider] = lambda: MockLLMProvider()
-    with TestClient(app) as test_client:
+    with TestClient(app, headers=a1_headers(test_db_session, "ANALYST")) as test_client:
         yield test_client
     app.dependency_overrides.clear()
 
@@ -139,7 +139,7 @@ def test_get_investigation_detail_and_404(client):
 # ==============================================================================
 # 8, 9, 10, 11, 12, 13. POST /api/investigations/{id}/review
 # ==============================================================================
-def test_investigation_review_lifecycle(client):
+def test_investigation_review_lifecycle(client, test_db_session, a1_headers):
     """
     8. Review accepts APPROVED.
     9. Review accepts REJECTED.
@@ -150,6 +150,27 @@ def test_investigation_review_lifecycle(client):
     """
     ask_resp = client.post("/api/ask", json={"question": "Review lifecycle check?", "max_turns": 3})
     inv_id = ask_resp.json()["metadata"]["investigation_id"]
+
+    # Grant the reviewer explicit membership in the investigation's workspace (Task 8 isolation)
+    from app.models.investigation import Investigation
+    from app.models.user import User
+    from app.models.workspace import WorkspaceMember
+    rev_headers = a1_headers(test_db_session, "REVIEWER")
+    client.headers.update(rev_headers)
+    inv_rec = test_db_session.query(Investigation).filter_by(investigation_id=inv_id).one()
+    rev_user = test_db_session.query(User).filter_by(role="REVIEWER").first()
+    if inv_rec.workspace_id and rev_user:
+        existing_mem = test_db_session.query(WorkspaceMember).filter_by(
+            workspace_id=inv_rec.workspace_id, user_id=rev_user.user_id
+        ).first()
+        if not existing_mem:
+            test_db_session.add(WorkspaceMember(
+                id="mem_test_lifecycle_rev",
+                workspace_id=inv_rec.workspace_id,
+                user_id=rev_user.user_id,
+                role="MEMBER",
+            ))
+            test_db_session.commit()
 
     # 8 & 12: APPROVED
     rev1 = client.post(

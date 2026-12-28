@@ -8,7 +8,7 @@ from app.services.investigation_service import InvestigationService
 
 
 @pytest.fixture
-def client(test_db_session):
+def client(test_db_session, a1_headers):
     """
     FastAPI TestClient with overridden get_db and get_llm_provider dependencies.
     """
@@ -24,7 +24,7 @@ def client(test_db_session):
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_llm_provider] = override_get_llm_provider
 
-    with TestClient(app) as test_client:
+    with TestClient(app, headers=a1_headers(test_db_session, "ANALYST")) as test_client:
         yield test_client
 
     app.dependency_overrides.clear()
@@ -210,11 +210,11 @@ def test_get_investigations_search_and_filtering(client, test_db_session):
     """
     Verifies GET /api/investigations supports search, status, and robustness_status query parameters.
     """
-    inv1 = InvestigationService.create_investigation(test_db_session, question="Quarterly sales performance in East")
+    inv1 = InvestigationService.create_investigation(test_db_session, question="Quarterly sales performance in East", owner_id="usr_analyst_01")
     inv1.status = "COMPLETED"
     inv1.robustness_status = "STABLE"
 
-    inv2 = InvestigationService.create_investigation(test_db_session, question="Discount sensitivity analysis")
+    inv2 = InvestigationService.create_investigation(test_db_session, question="Discount sensitivity analysis", owner_id="usr_analyst_01")
     inv2.status = "REQUIRES_REVIEW"
     inv2.robustness_status = "SENSITIVE"
 

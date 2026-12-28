@@ -10,7 +10,7 @@ from app.schemas.sql_tool import SQLQueryRequest
 
 
 @pytest.fixture
-def client(test_db_session):
+def client(test_db_session, a1_headers):
     def override_get_db():
         try:
             yield test_db_session
@@ -18,7 +18,7 @@ def client(test_db_session):
             pass
 
     app.dependency_overrides[get_db] = override_get_db
-    with TestClient(app) as test_client:
+    with TestClient(app, headers=a1_headers(test_db_session, "ANALYST")) as test_client:
         yield test_client
     app.dependency_overrides.clear()
 
@@ -133,6 +133,14 @@ def test_schema_introspection_includes_uploaded_table(client, test_db_session):
     assert upload_res.status_code in (200, 201)
     table_name = upload_res.json()["table_name"]
 
-    schema_context = get_database_schema(test_db_session)
+    from app.schemas.authorization import AuthorizedDataContext
+
+    upload_ctx = AuthorizedDataContext(
+        workspace_id="ws_upload_test",
+        user_id="usr_upload_test",
+        allowed_tables=(table_name,),
+        core_tables_enabled=False,
+    )
+    schema_context = get_database_schema(test_db_session, auth_context=upload_ctx)
     table_names = [t.name for t in schema_context.tables]
-    assert table_name in table_names
+    assert table_names == [table_name]

@@ -131,7 +131,15 @@ def test_schema_introspection(test_db_session):
     """
     Verifies get_database_schema returns accurate table names, columns, primary keys, and foreign keys.
     """
-    schema = get_database_schema(test_db_session)
+    from app.schemas.authorization import AuthorizedDataContext
+
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
+    schema = get_database_schema(test_db_session, auth_context=ctx)
     table_names = [t.name for t in schema.tables]
 
     assert "customers" in table_names

@@ -1,11 +1,9 @@
 import React, { useState } from 'react';
-import { PRESET_QUESTIONS } from '../mocks/mockData.js';
+import { PRESET_QUESTIONS } from '../constants/prompts.js';
 
 export function QuestionInput({
   onSubmit,
   loading,
-  useMock,
-  onToggleMock,
   activeInvestigationId = null,
   turnCount = 0,
   onStartNew
@@ -68,18 +66,6 @@ export function QuestionInput({
               + New Investigation
             </button>
           )}
-          <label className="mode-toggle-switch" title={`Switch to ${useMock ? 'Live API' : 'Mock'} mode`}>
-            <span className="toggle-label-text">
-              {useMock ? 'Mock API' : 'Live API'}
-            </span>
-            <input
-              type="checkbox"
-              checked={useMock}
-              onChange={(e) => onToggleMock(e.target.checked)}
-              aria-label="Toggle between Mock Mode and Live API Mode"
-            />
-            <span className="switch-slider" aria-hidden="true"></span>
-          </label>
         </div>
       </div>
 

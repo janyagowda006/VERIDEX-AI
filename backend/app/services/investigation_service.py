@@ -21,6 +21,7 @@ from app.models.investigation import (
     utcnow,
     _utc_now
 )
+from app.models.user import User
 from app.schemas.ai import AskResponse, ToolCallRecord
 from app.schemas.evidence import EvidenceItem, ClaimEvidence
 from app.schemas.decision import DecisionAnalysis
@@ -126,6 +127,7 @@ class InvestigationService:
         response: Optional[AskResponse] = None,
         investigation_id: Optional[str] = None,
         owner_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
         **kwargs
     ) -> Investigation:
         """
@@ -163,8 +165,6 @@ class InvestigationService:
         existing_inv = None
         if not _is_mock_session(session):
             try:
-                from app.api.deps import seed_default_users_if_needed
-                seed_default_users_if_needed(session)
                 existing_inv = session.query(Investigation).filter(Investigation.investigation_id == target_inv_id).first()
             except Exception:
                 try:
@@ -236,6 +236,7 @@ class InvestigationService:
                     result_json=result_json_str,
                     error_message=err_msg,
                     owner_id=owner_id,
+                    workspace_id=workspace_id,
                     answer=resp.answer,
                     claims_json=claims_json,
                     evidence_json=evidence_json,
@@ -485,7 +486,8 @@ class InvestigationService:
             tool_calls_count=investigation.tool_calls_count or 0,
             evidence_count=investigation.evidence_count or 0,
             claims_count=investigation.claims_count or 0,
-            owner_id=investigation.owner_id
+            owner_id=investigation.owner_id,
+            workspace_id=investigation.workspace_id
         )
 
 
@@ -555,7 +557,8 @@ class InvestigationService:
             tool_calls_count=inv.tool_calls_count or 0,
             evidence_count=inv.evidence_count or 0,
             claims_count=inv.claims_count or 0,
-            owner_id=inv.owner_id
+            owner_id=inv.owner_id,
+            workspace_id=inv.workspace_id
         )
 
     @classmethod
@@ -569,6 +572,7 @@ class InvestigationService:
         status: Optional[str] = None,
         robustness_status: Optional[str] = None,
         owner_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
         **kwargs
     ) -> List[Investigation]:
         """
@@ -604,6 +608,9 @@ class InvestigationService:
 
         if owner_id:
             query = query.filter(Investigation.owner_id == owner_id)
+
+        if workspace_id:
+            query = query.filter(Investigation.workspace_id == workspace_id)
 
         if search and str(search).strip():
             term = f"%{str(search).strip()}%"
@@ -645,17 +652,30 @@ class InvestigationService:
         if not inv:
             raise InvestigationNotFoundError(f"Investigation '{investigation_id}' not found.")
 
-        if inv.status == InvestigationStatus.IN_PROGRESS.value:
-            raise ValueError(f"Cannot submit review for investigation '{investigation_id}' while status is IN_PROGRESS.")
+        eligible_statuses = {
+            InvestigationStatus.COMPLETED.value,
+            InvestigationStatus.REQUIRES_REVIEW.value,
+        }
+        if inv.status not in eligible_statuses:
+            raise ValueError(
+                f"Cannot submit review for investigation '{investigation_id}' while status is {inv.status}. "
+                "Only COMPLETED or REQUIRES_REVIEW investigations are eligible for review."
+            )
 
         decision_val = review_decision.value if hasattr(review_decision, "value") else str(review_decision)
         decision_val = decision_val.upper()
         if decision_val not in ("APPROVED", "REJECTED", "FLAGGED"):
             raise ValueError(f"Invalid review decision '{decision_val}'. Allowed values are APPROVED, REJECTED, FLAGGED.")
 
-        final_reviewer = reviewer_user_id or "reviewer_user"
+        if not reviewer_user_id or not str(reviewer_user_id).strip():
+            raise ValueError("Authenticated reviewer_user_id is required to record a review.")
+        final_reviewer = str(reviewer_user_id).strip()
         if inv.owner_id and inv.owner_id == final_reviewer:
             raise ValueError("Self-Review Blocked: You cannot review an investigation you initiated.")
+
+        reviewer = session.query(User).filter_by(user_id=final_reviewer).one_or_none()
+        if not reviewer or not reviewer.is_active or reviewer.role not in ("REVIEWER", "ADMIN"):
+            raise ValueError("Authenticated reviewer is not authorized to review.")
 
         inv.review_status = decision_val
 
@@ -776,7 +796,7 @@ class InvestigationService:
         inst = cls(db)
         st = getattr(review_data, "status", getattr(review_data, "review_status", None))
         notes = getattr(review_data, "review_notes", getattr(review_data, "reviewer_notes", None))
-        r_id = reviewer_user_id or getattr(review_data, "reviewer_id", None)
+        r_id = reviewer_user_id
         inst.update_review(
             investigation_id=investigation_id,
             review_decision=st,
@@ -813,9 +833,35 @@ class InvestigationService:
         )
 
     @classmethod
-    def get_metrics_summary(cls, db: Session) -> InvestigationMetricsSummary:
-        total_investigations = db.query(func.count(Investigation.investigation_id)).scalar() or 0
-        total_reviews = db.query(func.count(InvestigationReview.review_id)).scalar() or 0
+    def get_metrics_summary(
+        cls,
+        db: Session,
+        owner_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> InvestigationMetricsSummary:
+        inv_filter = []
+        if owner_id:
+            inv_filter.append(Investigation.owner_id == owner_id)
+        if workspace_id:
+            inv_filter.append(Investigation.workspace_id == workspace_id)
+
+        total_investigations = (
+            db.query(func.count(Investigation.investigation_id))
+            .filter(*inv_filter)
+            .scalar()
+            or 0
+        )
+
+        if inv_filter:
+            total_reviews = (
+                db.query(func.count(InvestigationReview.review_id))
+                .join(Investigation, InvestigationReview.investigation_id == Investigation.investigation_id)
+                .filter(*inv_filter)
+                .scalar()
+                or 0
+            )
+        else:
+            total_reviews = db.query(func.count(InvestigationReview.review_id)).scalar() or 0
 
         status_counts: Dict[str, int] = {
             "COMPLETED": 0,
@@ -823,7 +869,12 @@ class InvestigationService:
             "FAILED": 0,
             "IN_PROGRESS": 0
         }
-        status_rows = db.query(Investigation.status, func.count(Investigation.investigation_id)).group_by(Investigation.status).all()
+        status_rows = (
+            db.query(Investigation.status, func.count(Investigation.investigation_id))
+            .filter(*inv_filter)
+            .group_by(Investigation.status)
+            .all()
+        )
         for st, count in status_rows:
             if st:
                 status_counts[st] = count
@@ -833,7 +884,20 @@ class InvestigationService:
             "REJECTED": 0,
             "FLAGGED": 0
         }
-        review_rows = db.query(InvestigationReview.review_status, func.count(InvestigationReview.review_id)).group_by(InvestigationReview.review_status).all()
+        if inv_filter:
+            review_rows = (
+                db.query(InvestigationReview.review_status, func.count(InvestigationReview.review_id))
+                .join(Investigation, InvestigationReview.investigation_id == Investigation.investigation_id)
+                .filter(*inv_filter)
+                .group_by(InvestigationReview.review_status)
+                .all()
+            )
+        else:
+            review_rows = (
+                db.query(InvestigationReview.review_status, func.count(InvestigationReview.review_id))
+                .group_by(InvestigationReview.review_status)
+                .all()
+            )
         for r_st, count in review_rows:
             if r_st:
                 review_counts[r_st] = count
@@ -843,12 +907,21 @@ class InvestigationService:
             "SENSITIVE": 0,
             "INSUFFICIENT_EVIDENCE": 0
         }
-        rob_rows = db.query(Investigation.robustness_status, func.count(Investigation.investigation_id)).group_by(Investigation.robustness_status).all()
+        rob_rows = (
+            db.query(Investigation.robustness_status, func.count(Investigation.investigation_id))
+            .filter(*inv_filter)
+            .group_by(Investigation.robustness_status)
+            .all()
+        )
         for rob_st, count in rob_rows:
             if rob_st:
                 robustness_counts[rob_st] = count
 
-        avg_ms = db.query(func.avg(Investigation.execution_time_ms)).filter(Investigation.execution_time_ms.isnot(None)).scalar()
+        avg_ms = (
+            db.query(func.avg(Investigation.execution_time_ms))
+            .filter(Investigation.execution_time_ms.isnot(None), *inv_filter)
+            .scalar()
+        )
         avg_exec_time = round(float(avg_ms), 2) if avg_ms is not None else None
 
         return InvestigationMetricsSummary(

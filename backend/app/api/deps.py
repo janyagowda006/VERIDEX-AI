@@ -1,14 +1,17 @@
 import os
-from typing import Optional, List, Callable
+from typing import Optional
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
-from app.core.config import settings
+from app.core.config import settings, normalize_environment, SECURE_ENVIRONMENTS
 from app.core.db import get_db
 from app.core.auth import decode_access_token, get_password_hash
-from app.models.business_data import Base
 from app.models.user import User
-from app.models.investigation import Investigation, InvestigationReview, InvestigationTurn
+from app.schemas.authorization import AuthorizedDataContext, WorkspaceContext
+from app.services.workspace_service import (
+    resolve_authorized_data_context,
+    resolve_workspace_context,
+)
 
 security_scheme = HTTPBearer(auto_error=False)
 
@@ -44,14 +47,78 @@ DEFAULT_USERS = [
 ]
 
 
-def seed_default_users_if_needed(db: Session):
+def _resolve_request_environment(request: Optional[Request] = None) -> str:
+    process_env = normalize_environment()
+    raw_env = getattr(request.app.state, "ENVIRONMENT", None) if request is not None else None
+    env = normalize_environment(raw_env) if raw_env is not None else process_env
+    if process_env in SECURE_ENVIRONMENTS and env not in SECURE_ENVIRONMENTS:
+        return process_env
+    return env
+
+
+def is_demo_identity(user_id: str, email: str) -> bool:
+    return any(
+        str(user_id or "").casefold() == entry["user_id"].casefold()
+        or str(email or "").strip().casefold() == entry["email"].casefold()
+        for entry in DEFAULT_USERS
+    )
+
+
+def _configured_flag(name: str) -> bool:
+    value = os.environ.get(name)
+    if value is not None:
+        return value.strip().lower() in ("1", "true", "yes")
+    return getattr(settings, name, False) is True
+
+
+def _is_mock_auth_enabled(request: Request, env: str) -> bool:
     """
-    Ensures baseline default users exist in DB for manual/dev/testing ease.
-    Dynamically creates tables on the session bind if not present.
+    Dev/test header mock auth is strictly disabled in staging/production,
+    and even in development/test requires explicit opt-in configuration.
     """
+    if env in SECURE_ENVIRONMENTS:
+        return False
+    app_flag = getattr(request.app.state, "ALLOW_DEV_MOCK_AUTH", None)
+    if app_flag is not None:
+        return app_flag is True
+    return _configured_flag("ALLOW_DEV_MOCK_AUTH")
+
+
+def seed_default_users_if_needed(
+    db: Session,
+    environment: Optional[str] = None,
+    allow_test_seed: Optional[bool] = None
+) -> bool:
+    """
+    Seeds demo accounts only in explicitly enabled local development or isolated in-memory tests.
+    Strictly disabled in production and staging, including when test flags are present.
+    Never performs runtime schema creation (Base.metadata.create_all).
+    Returns True if seeding was executed, False if blocked by environment rules.
+    """
+    env = normalize_environment(environment)
+    is_test_opt_in = (
+        bool(allow_test_seed)
+        if allow_test_seed is not None
+        else os.environ.get("TESTING", "").strip().lower() in ("1", "true", "yes")
+    )
+    if env in SECURE_ENVIRONMENTS or normalize_environment() in SECURE_ENVIRONMENTS:
+        return False
+    if not is_test_opt_in and not (env == "development" and _configured_flag("ALLOW_DEV_DEMO_SEED")):
+        return False
+
     try:
         bind = db.get_bind()
-        Base.metadata.create_all(bind=bind)
+        url = getattr(bind, "url", None) or bind.engine.url
+        # TESTING may only seed isolated in-memory SQLite. An explicit dev opt-in
+        # may additionally seed a local SQLite file or loopback PostgreSQL.
+        if is_test_opt_in:
+            if url.get_backend_name() != "sqlite" or url.database not in (None, "", ":memory:"):
+                return False
+        elif url.get_backend_name() != "sqlite" and not (
+            url.get_backend_name() == "postgresql"
+            and url.host in ("localhost", "127.0.0.1", "::1")
+        ):
+            return False
 
         existing = db.query(User.user_id).filter(User.email == "analyst@veridex.ai").first()
         if not existing:
@@ -72,8 +139,12 @@ def seed_default_users_if_needed(db: Session):
                 db.commit()
             except Exception:
                 sp.rollback()
+                db.rollback()
+                return False
+        return True
     except Exception:
-        pass
+        db.rollback()
+        return False
 
 
 def get_current_user(
@@ -82,39 +153,41 @@ def get_current_user(
     db: Session = Depends(get_db)
 ) -> User:
     """
-    Extracts and verifies JWT token from Bearer header or Dev Mock Headers.
+    Extracts and verifies the authenticated user from a Bearer JWT token
+    (or explicitly enabled non-production mock headers).
+    Never implicitly grants unauthenticated administrator access,
+    never performs database schema creation, and always resolves
+    authoritative role/active state from the database user record.
     """
-    seed_default_users_if_needed(db)
+    env = _resolve_request_environment(request)
 
-    token = None
+    token: Optional[str] = None
+    auth_header = request.headers.get("Authorization")
     if credentials and credentials.credentials:
-        token = credentials.credentials
-    else:
-        auth_header = request.headers.get("Authorization")
-        if auth_header and auth_header.startswith("Bearer "):
+        token = credentials.credentials.strip()
+    elif auth_header is not None:
+        if auth_header.startswith("Bearer "):
             token = auth_header[7:].strip()
+        if not token:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Could not validate credentials",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
-    # DEV MOCK AUTH & TEST FALLBACK
     mock_user_id = request.headers.get("X-Veridex-Mock-User-Id")
     mock_role = request.headers.get("X-Veridex-Mock-Role")
     no_auth_fallback = request.headers.get("X-Veridex-No-Auth-Fallback")
 
-    env = getattr(request.app.state, "ENVIRONMENT", None) or os.environ.get("ENVIRONMENT") or getattr(settings, "ENVIRONMENT", "development")
-    env = str(env).strip().lower()
-
-    if not token and env == "development" and not no_auth_fallback:
-        if mock_user_id or mock_role:
+    if not token and not no_auth_fallback and (mock_user_id or mock_role):
+        if _is_mock_auth_enabled(request, env):
+            user = None
             if mock_user_id:
                 user = db.query(User).filter(User.user_id == mock_user_id).first()
-            else:
-                role_to_use = mock_role if mock_role in ["ANALYST", "REVIEWER", "AUDITOR", "ADMIN"] else "ANALYST"
-                user = db.query(User).filter(User.role == role_to_use).first()
+            elif mock_role and mock_role in ("ANALYST", "REVIEWER", "AUDITOR", "ADMIN"):
+                user = db.query(User).filter(User.role == mock_role).first()
             if user and user.is_active:
                 return user
-        else:
-            default_user = db.query(User).filter(User.role == "ADMIN").first()
-            if default_user and default_user.is_active:
-                return default_user
 
     if not token:
         raise HTTPException(
@@ -123,21 +196,30 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    signing_secret = getattr(request.app.state, "JWT_SECRET", None) or os.environ.get("JWT_SECRET") or getattr(settings, "JWT_SECRET", None)
-    payload = decode_access_token(token, secret_key=signing_secret)
+    signing_secret = getattr(request.app.state, "JWT_SECRET", None)
+    if signing_secret is None:
+        signing_secret = os.environ.get("JWT_SECRET", settings.JWT_SECRET)
+    payload = decode_access_token(token, secret_key=signing_secret, environment=env)
     user_id = payload.get("user_id")
-    if not user_id:
+    if not isinstance(user_id, str) or not user_id.strip():
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token payload",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    user = db.query(User).filter(User.user_id == user_id).first()
+    user = db.query(User).filter(User.user_id == user_id.strip()).first()
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    if env in SECURE_ENVIRONMENTS and is_demo_identity(user.user_id, user.email):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is not permitted in this environment",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
@@ -153,8 +235,9 @@ def get_current_user(
 
 def require_roles(*allowed_roles: str):
     """
-    Dependency generator for RBAC role checking.
-    ADMIN role is automatically permitted on all endpoints unless explicitly restricted.
+    Dependency generator for authoritative server-side RBAC role checking.
+    Uses the database-backed current_user.role, ignoring any token role claim.
+    ADMIN role is permitted on all RBAC-guarded endpoints.
     """
     def dependency(current_user: User = Depends(get_current_user)) -> User:
         if current_user.role == "ADMIN" or current_user.role in allowed_roles:
@@ -164,3 +247,31 @@ def require_roles(*allowed_roles: str):
             detail=f"User with role '{current_user.role}' is not authorized to access this resource."
         )
     return dependency
+
+
+def get_active_workspace(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> WorkspaceContext:
+    """
+    Resolves and authorizes the caller's active workspace server-side.
+    Any X-Workspace-Id header or workspace_id query parameter is treated strictly
+    as an untrusted ID verified against WorkspaceMember.
+    """
+    raw_ws_id = request.headers.get("X-Workspace-Id") or request.query_params.get("workspace_id")
+    return resolve_workspace_context(db, current_user, workspace_id=raw_ws_id)
+
+
+def get_authorized_data_context(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN")),
+) -> AuthorizedDataContext:
+    """
+    Canonical server-resolved C4 AuthorizedDataContext dependency backed by
+    Workspace, WorkspaceMember, and DatasetRegistry.
+    Never trusts client- or LLM-supplied allowed_tables or core_tables_enabled.
+    """
+    raw_ws_id = request.headers.get("X-Workspace-Id") or request.query_params.get("workspace_id")
+    return resolve_authorized_data_context(db, current_user, workspace_id=raw_ws_id)

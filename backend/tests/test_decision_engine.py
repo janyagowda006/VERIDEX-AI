@@ -9,7 +9,6 @@ from app.services.robustness import RobustnessEngine
 from app.ai.orchestrator import run_investigation_loop
 from app.ai.provider import MockLLMProvider, get_llm_provider
 
-client = TestClient(app)
 
 
 def test_decision_criterion_evaluation_greater_than():
@@ -177,10 +176,11 @@ def test_orchestrator_integration_returns_decision_analysis(test_db_session):
     assert res.analysis.robustness.status in ["STABLE", "SENSITIVE", "INSUFFICIENT_EVIDENCE"]
 
 
-def test_ask_endpoint_returns_decision_analysis_payload(test_db_session):
+def test_ask_endpoint_returns_decision_analysis_payload(test_db_session, a1_headers):
     app.dependency_overrides[get_db] = lambda: test_db_session
     app.dependency_overrides[get_llm_provider] = lambda: MockLLMProvider()
 
+    client = TestClient(app, headers=a1_headers(test_db_session))
     try:
         response = client.post(
             "/api/ask",

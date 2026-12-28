@@ -426,11 +426,11 @@ def test_customer_zero_revenue_preserves_cohort_size(synthetic_campaign_db):
 # -------------------------------------------------------------
 # 14. API Endpoint Validation (/tools/campaign-impact)
 # -------------------------------------------------------------
-def test_api_endpoint_tools_campaign_impact(synthetic_campaign_db, synthetic_campaign_definition):
+def test_api_endpoint_tools_campaign_impact(synthetic_campaign_db, synthetic_campaign_definition, a1_headers):
     # Register test campaign in registry for endpoint access
     register_campaign(synthetic_campaign_definition)
 
-    client = TestClient(app)
+    client = TestClient(app, headers=a1_headers(synthetic_campaign_db))
     from app.core.db import get_db
 
     def override_get_db():
@@ -532,8 +532,8 @@ def test_selection_bias_and_observational_limitations(synthetic_campaign_db, syn
 # -------------------------------------------------------------
 # 18. Live API Exercise: POST /tools/campaign-impact with CMP-2025-Q3-SOUTH
 # -------------------------------------------------------------
-def test_api_exercise_demo_campaign(test_db_session):
-    client = TestClient(app)
+def test_api_exercise_demo_campaign(test_db_session, a1_headers):
+    client = TestClient(app, headers=a1_headers(test_db_session))
     from app.core.db import get_db
 
     def override_get_db():

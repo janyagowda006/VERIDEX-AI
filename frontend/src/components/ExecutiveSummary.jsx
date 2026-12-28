@@ -15,9 +15,9 @@ export function ExecutiveSummary({ data, onSelectEvidence, useMock = false, curr
   const canExport = ['REVIEWER', 'AUDITOR', 'ADMIN'].includes(userRole);
 
   const { claims = [], evidence = [], analysis, metadata = {}, latest_review = null, status = 'COMPLETED' } = data;
-  const investigationId = metadata.investigation_id || data.investigation_id || "inv_mock_123456";
+  const investigationId = metadata.investigation_id || data.investigation_id || null;
   const recommendation = analysis?.recommendation || null;
-  const robustnessStatus = analysis?.robustness?.status || metadata.robustness_status || 'STABLE';
+  const robustnessStatus = analysis?.robustness?.status || metadata.robustness_status || 'INSUFFICIENT_EVIDENCE';
   const criteria = analysis?.criteria_evaluated || [];
   const criteriaPassed = criteria.filter((c) => c.is_met).length;
 
@@ -27,6 +27,10 @@ export function ExecutiveSummary({ data, onSelectEvidence, useMock = false, curr
 
   const handleExport = async (format) => {
     if (!canExport) return;
+    if (!investigationId) {
+      setExportError("Cannot export report: missing persisted investigation ID.");
+      return;
+    }
     setExportLoading(true);
     setExportError(null);
 

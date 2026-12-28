@@ -101,7 +101,7 @@ export function Sidebar({
   activeView = 'investigations',
   onSelectView,
   currentUser = null,
-  workspaceName = 'Acme Retail',
+  workspaceName = 'Default Workspace',
   onLogout = null
 }) {
   const userInitials = currentUser?.full_name

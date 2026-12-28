@@ -1,26 +1,40 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import { listWorkspaces } from '../../api/client.js';
 import './SettingsView.css';
 
 export function SettingsView({ onNavigate }) {
   const [activeTab, setActiveTab] = useState('ws');
-  const [workspaceName, setWorkspaceName] = useState('Acme Retail');
-  const [savedNotice, setSavedNotice] = useState(false);
+  const [workspaces, setWorkspaces] = useState([]);
+  const [wsLoading, setWsLoading] = useState(true);
+  const [wsError, setWsError] = useState(null);
 
-  // Preferences state
+  // Preferences state (local browser UI preferences only)
   const [density, setDensity] = useState('Comfortable');
   const [tech, setTech] = useState(false);
   const [panel, setPanel] = useState(true);
 
-  const handleSaveWorkspace = () => {
-    setSavedNotice(true);
-    setTimeout(() => {
-      setSavedNotice(false);
-    }, 1600);
-  };
+  useEffect(() => {
+    let mounted = true;
+    setWsLoading(true);
+    setWsError(null);
+    listWorkspaces()
+      .then((list) => {
+        if (!mounted) return;
+        setWorkspaces(Array.isArray(list) ? list : []);
+      })
+      .catch((err) => {
+        if (!mounted) return;
+        setWsError(err?.detail || err?.message || 'Failed to load workspace details from backend.');
+      })
+      .finally(() => {
+        if (mounted) setWsLoading(false);
+      });
+    return () => {
+      mounted = false;
+    };
+  }, []);
 
-  const handleCancelWorkspace = () => {
-    setWorkspaceName('Acme Retail');
-  };
+  const primaryWorkspace = workspaces[0] || null;
 
   return (
     <main className="settings-page-container">
@@ -68,38 +82,52 @@ export function SettingsView({ onNavigate }) {
           {activeTab === 'ws' && (
             <>
               <h2>Workspace</h2>
-              <p>Basic details for this workspace.</p>
-              <div className="card">
-                <div className="row">
-                  <div>
-                    <b>Workspace name</b>
-                    <small>Shown in the sidebar</small>
+              <p>Authorized workspace details retrieved from the backend server.</p>
+              {wsLoading ? (
+                <div className="card" role="status">
+                  <div className="row">
+                    <span>Loading workspace details…</span>
                   </div>
-                  <input
-                    className="inp"
-                    value={workspaceName}
-                    onChange={(e) => setWorkspaceName(e.target.value)}
-                  />
                 </div>
-                <div className="row">
-                  <div>
-                    <b>Workspace ID</b>
-                    <small>Read-only</small>
+              ) : wsError ? (
+                <div className="card" role="alert">
+                  <div className="row">
+                    <span>{wsError}</span>
                   </div>
-                  <div className="ro">ws_7f3a91c2</div>
                 </div>
-              </div>
-
-              <div className="bar">
-                <span className={`saved ${savedNotice ? 'show' : ''}`} id="sv">
-                  Saved
-                </span>
-                <button className="btn" onClick={handleCancelWorkspace}>
-                  Cancel
-                </button>
-                <button className="btn p" id="save" onClick={handleSaveWorkspace}>
-                  Save changes
-                </button>
+              ) : !primaryWorkspace ? (
+                <div className="card" role="status">
+                  <div className="row">
+                    <span>No authorized workspace is assigned to this account.</span>
+                  </div>
+                </div>
+              ) : (
+                <div className="card">
+                  <div className="row">
+                    <div>
+                      <b>Workspace name</b>
+                      <small>Managed by server workspace policy</small>
+                    </div>
+                    <div className="ro">{primaryWorkspace.name}</div>
+                  </div>
+                  <div className="row">
+                    <div>
+                      <b>Workspace ID</b>
+                      <small>Read-only</small>
+                    </div>
+                    <div className="ro">{primaryWorkspace.workspace_id}</div>
+                  </div>
+                  <div className="row">
+                    <div>
+                      <b>Your role</b>
+                      <small>Server-verified workspace membership</small>
+                    </div>
+                    <div className="ro">{primaryWorkspace.role}</div>
+                  </div>
+                </div>
+              )}
+              <div className="info">
+                Workspace renaming is not yet exposed by the backend API; changes must be made by an administrator.
               </div>
             </>
           )}

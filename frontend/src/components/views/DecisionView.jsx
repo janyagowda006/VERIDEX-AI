@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { CandidateComparisonChart } from '../visualization/CandidateComparisonChart.jsx';
 import { CriteriaThresholdView } from '../visualization/CriteriaThresholdView.jsx';
 import { HumanReviewPanel } from '../HumanReviewPanel.jsx';
+import { downloadInvestigationReport } from '../../api/client.js';
 
 /**
  * Dedicated Decision Intelligence View matching the official VERIDEX interactive prototype.
@@ -13,9 +14,14 @@ export function DecisionView({
   onSelectEvidence = null,
   onNavigate = null,
   currentUser = null,
-  useMock = true
+  useMock = false
 }) {
   const [valueMode, setValueMode] = useState('norm'); // 'norm' | 'raw'
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState(null);
+
+  const userRole = currentUser?.role || 'ANALYST';
+  const canExport = ['REVIEWER', 'AUDITOR', 'ADMIN'].includes(userRole);
 
   const analysis = data?.analysis;
   const recommendation = analysis?.recommendation;
@@ -23,7 +29,12 @@ export function DecisionView({
   const rankings = analysis?.rankings || [];
   const criteria = analysis?.criteria_evaluated || [];
   const evidenceList = data?.evidence || [];
-  const supportingIds = recommendation?.supporting_evidence_ids || ['ev_fact_1'];
+  const supportingIds = Array.isArray(recommendation?.supporting_evidence_ids)
+    ? recommendation.supporting_evidence_ids
+    : [];
+  const limitations = Array.isArray(recommendation?.limitations)
+    ? recommendation.limitations
+    : [];
 
   if (!analysis) {
     return (
@@ -55,15 +66,18 @@ export function DecisionView({
     supportingIds.includes(e.evidence_id)
   );
 
-  const topCandidate = rankings[0]?.region
+  // C13 standardized ranking contract: prefer candidate_id over legacy keys, never fabricate defaults
+  const topCandidate = rankings[0]?.candidate_id
+    || rankings[0]?.region
     || rankings[0]?.candidate
-    || recommendation?.action_title?.replace(/^Prioritize\s+/i, '')
-    || 'North';
+    || null;
 
-  const topScore = rankings[0]?.score
-    || (typeof rankings[0]?.gross_revenue === 'number' ? '1.00' : '0.90');
+  const rawTopScore = rankings[0]?.score;
+  const topScore = typeof rawTopScore === 'number' && Number.isFinite(rawTopScore)
+    ? rawTopScore.toFixed(2)
+    : (rawTopScore !== undefined && rawTopScore !== null ? String(rawTopScore) : '—');
 
-  const robustnessStatus = robustness?.status || recommendation?.robustness_status || 'STABLE';
+  const robustnessStatus = robustness?.status || recommendation?.robustness_status || 'INSUFFICIENT_EVIDENCE';
   const robustnessBadgeClass = robustnessStatus === 'STABLE'
     ? 'b-ok'
     : robustnessStatus === 'SENSITIVE'
@@ -77,6 +91,25 @@ export function DecisionView({
       : '○ Insufficient';
 
   const thresholdCriteria = criteria.filter((c) => c.operator && c.threshold_value !== undefined);
+  const invId = data?.metadata?.investigation_id || data?.investigation_id || null;
+  const ownerId = data?.owner_id || data?.metadata?.owner_id || null;
+
+  const handleExport = async (format) => {
+    if (!canExport) return;
+    if (!invId) {
+      setExportError('Cannot export report: missing persisted investigation ID.');
+      return;
+    }
+    setExporting(true);
+    setExportError(null);
+    try {
+      await downloadInvestigationReport(invId, format, useMock);
+    } catch (err) {
+      setExportError(err?.detail || err?.message || 'Export failed.');
+    } finally {
+      setExporting(false);
+    }
+  };
 
   return (
     <div className="view-shell decision-view-shell" role="region" aria-label="Decision Intelligence Dashboard">
@@ -91,15 +124,15 @@ export function DecisionView({
         </button>
         <span className="crumb-sep">/</span>
         <span className="crumb-context">
-          from {data?.metadata?.investigation_id || 'active_investigation'}
+          {invId ? `from ${invId}` : 'unsaved investigation'}
         </span>
       </div>
 
       {/* Title & Subtitle */}
       <div className="decision-view-header">
-        <h1 className="decision-view-title">{data?.question || 'What region should we prioritize for Q4?'}</h1>
+        <h1 className="decision-view-title">{data?.question || 'Decision Intelligence Analysis'}</h1>
         <p className="decision-view-subtitle">
-          {rankings.length} candidates · {criteria.length} criteria · {thresholdCriteria.length || 1} threshold condition(s)
+          {rankings.length} candidate(s) · {criteria.length} criteria · {thresholdCriteria.length} threshold condition(s)
         </p>
       </div>
 
@@ -107,13 +140,22 @@ export function DecisionView({
       <div className="card decision-hero-rec-card">
         <div className="rec-main-col">
           <span className="cap-label">Recommendation</span>
-          <h2 className="rec-headline">{recommendation?.action_title || `Prioritize ${topCandidate} region`}</h2>
+          <h2 className="rec-headline">
+            {recommendation?.action_title || (topCandidate ? `Top ranked candidate: ${topCandidate}` : 'No recommendation available')}
+          </h2>
           <p className="rec-rationale-text">
-            {recommendation?.rationale || `${topCandidate} ranks first across evaluated criteria and clears all threshold conditions.`}
+            {recommendation?.rationale || 'Insufficient backend ranking evidence to formulate a specific recommendation.'}
           </p>
+          {limitations.length > 0 && (
+            <ul className="rec-limitations-list" aria-label="Recommendation limitations" style={{ marginTop: '8px', fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+              {limitations.map((lim, idx) => (
+                <li key={idx}>{lim}</li>
+              ))}
+            </ul>
+          )}
           <div className="rec-supporting-eids">
             <span>Supported by:</span>
-            {supportingIds.map((eid) => (
+            {supportingIds.length > 0 ? supportingIds.map((eid) => (
               <button
                 key={eid}
                 type="button"
@@ -126,7 +168,9 @@ export function DecisionView({
               >
                 {eid}
               </button>
-            ))}
+            )) : (
+              <span className="summary-desc">No supporting evidence IDs attached.</span>
+            )}
           </div>
         </div>
 
@@ -138,7 +182,7 @@ export function DecisionView({
               {robustnessLabel}
             </span>
           </div>
-          <div style={{ marginTop: '8px' }}>
+          <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-end' }}>
             <button
               type="button"
               className="text-link-btn"
@@ -146,6 +190,31 @@ export function DecisionView({
             >
               View robustness →
             </button>
+            <div className="export-btn-group" role="group" aria-label="Export decision report">
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                disabled={exporting || !canExport || !invId}
+                title={!canExport ? 'Export requires REVIEWER, AUDITOR, or ADMIN role' : (!invId ? 'Missing persisted investigation ID' : 'Export JSON audit report')}
+                onClick={() => handleExport('json')}
+              >
+                Export JSON
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                disabled={exporting || !canExport || !invId}
+                title={!canExport ? 'Export requires REVIEWER, AUDITOR, or ADMIN role' : (!invId ? 'Missing persisted investigation ID' : 'Export Markdown audit report')}
+                onClick={() => handleExport('markdown')}
+              >
+                Export Markdown
+              </button>
+            </div>
+            {exportError && (
+              <div className="review-message message-error" role="alert" style={{ fontSize: '0.78rem' }}>
+                {exportError}
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -153,8 +222,8 @@ export function DecisionView({
       {/* Human Review & Approval Integration */}
       <div className="decision-approval-container">
         <HumanReviewPanel
-          key={data?.metadata?.investigation_id || 'inv_active'}
-          investigationId={data?.metadata?.investigation_id || 'inv_active'}
+          key={invId || 'no_investigation'}
+          investigationId={invId}
           investigationStatus={
             data?.status || (robustnessStatus === 'SENSITIVE' ? 'REQUIRES_REVIEW' : 'COMPLETED')
           }
@@ -162,7 +231,7 @@ export function DecisionView({
           reviewCount={data?.review_count || 0}
           useMock={useMock}
           currentUser={currentUser}
-          ownerId={data?.owner_id || data?.metadata?.owner_id || 'usr_analyst_01'}
+          ownerId={ownerId}
         />
       </div>
 
@@ -211,26 +280,36 @@ export function DecisionView({
                   </tr>
                 </thead>
                 <tbody>
-                  {rankings.map((cand, idx) => {
-                    const candName = cand.region || cand.candidate || cand.name || `Candidate #${idx + 1}`;
+                  {rankings.length === 0 ? (
+                    <tr>
+                      <td colSpan={criteria.length + 3} className="summary-desc">
+                        No ranked candidates returned by the backend.
+                      </td>
+                    </tr>
+                  ) : rankings.map((cand, idx) => {
+                    const candName = cand.candidate_id || cand.region || cand.candidate || cand.name || `Candidate #${idx + 1}`;
                     const isTop = idx === 0;
-                    const rawVal = cand.gross_revenue || cand.metric_value || cand.score || 0;
-                    const displayVal = typeof rawVal === 'number'
-                      ? (valueMode === 'raw' ? rawVal.toLocaleString() : (cand.score ?? (1 - idx * 0.25)).toFixed(2))
-                      : rawVal;
+                    const rawScore = cand.score;
+                    const displayScore = typeof rawScore === 'number' && Number.isFinite(rawScore)
+                      ? rawScore.toFixed(2)
+                      : (rawScore !== undefined && rawScore !== null ? String(rawScore) : '—');
+                    const rawMetric = cand.gross_revenue ?? cand.metric_value ?? rawScore;
+                    const displayVal = valueMode === 'raw'
+                      ? (typeof rawMetric === 'number' && Number.isFinite(rawMetric) ? rawMetric.toLocaleString() : '—')
+                      : displayScore;
 
                     return (
                       <tr key={candName} className={isTop ? 'highlight-row' : ''}>
-                        <td className="rank-cell">{cand.rank || idx + 1}</td>
+                        <td className="rank-cell">{cand.rank ?? idx + 1}</td>
                         <td>
                           <strong>{candName}</strong>
                           {isTop && <span className="top-badge">Top Candidate</span>}
                         </td>
                         {criteria.map((crit) => {
-                          const val = cand[crit.metric_name] ?? cand.details?.[crit.metric_name] ?? crit.actual_value;
-                          const fmtVal = typeof val === 'number'
-                            ? (valueMode === 'raw' ? val.toLocaleString() : (val / (val * 1.2 || 1)).toFixed(2))
-                            : String(val ?? '—');
+                          const val = cand[crit.metric_name] ?? cand.details?.[crit.metric_name];
+                          const fmtVal = typeof val === 'number' && Number.isFinite(val)
+                            ? (valueMode === 'raw' ? val.toLocaleString() : val.toFixed(2))
+                            : (val !== undefined && val !== null ? String(val) : '—');
 
                           return (
                             <td key={crit.criterion_id} style={{ textAlign: 'right', fontFamily: 'var(--font-mono)' }}>

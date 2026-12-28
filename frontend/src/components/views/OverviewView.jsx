@@ -20,23 +20,24 @@ export function OverviewView({
     setLoadingOverview(true);
     setOverviewError(null);
 
+    const errors = [];
     Promise.all([
-      getAnalyticsSummary(useMock).catch(() => {
+      getAnalyticsSummary(useMock).catch((err) => {
+        errors.push(err?.detail || err?.message || 'Analytics summary unavailable.');
         return null;
       }),
-      listInvestigations(5, 0, useMock).catch(() => {
-        return [];
+      listInvestigations(5, 0, useMock).catch((err) => {
+        errors.push(err?.detail || err?.message || 'Recent investigations unavailable.');
+        return null;
       })
     ])
       .then(([summary, list]) => {
         if (isMounted) {
           setAnalytics(summary);
           setRecentInvestigations(Array.isArray(list) ? list : []);
-        }
-      })
-      .catch((err) => {
-        if (isMounted) {
-          setOverviewError(err.message || 'Unable to connect to backend analytics service.');
+          if (errors.length > 0) {
+            setOverviewError(errors.join(' '));
+          }
         }
       })
       .finally(() => {
@@ -65,20 +66,20 @@ export function OverviewView({
     }
   };
 
-  // Derive honest statistics from backend responses
-  const totalInvCount = analytics?.total_investigations ?? recentInvestigations.length;
+  // Derive honest statistics strictly from backend responses (null = unavailable, never fabricate 100%)
+  const totalInvCount = analytics?.total_investigations ?? (recentInvestigations.length > 0 ? recentInvestigations.length : null);
   const totalEvidenceCount = analytics
-    ? (analytics.total_evidence_collected ?? recentInvestigations.reduce((acc, curr) => acc + (curr.evidence_count || 0), 0))
-    : (activeData?.evidence?.length ?? 0);
+    ? (analytics.total_evidence_collected ?? null)
+    : (Array.isArray(activeData?.evidence) ? activeData.evidence.length : null);
 
-  const supportedClaimsPct = activeData?.claims?.length
+  const supportedClaimsPct = Array.isArray(activeData?.claims) && activeData.claims.length > 0
     ? Math.round((activeData.claims.filter((c) => c.is_supported).length / activeData.claims.length) * 100)
-    : (recentInvestigations.length > 0 ? 100 : 0);
+    : null;
 
-  const stableDecisionsCount = analytics?.robustness_counts?.STABLE ?? 0;
+  const stableDecisionsCount = analytics?.robustness_counts ? (analytics.robustness_counts.STABLE ?? 0) : null;
   const totalDecisionsCount = analytics?.robustness_counts
     ? ((analytics.robustness_counts.STABLE || 0) + (analytics.robustness_counts.SENSITIVE || 0) + (analytics.robustness_counts.INSUFFICIENT_EVIDENCE || 0))
-    : 0;
+    : null;
 
   // Filter investigations awaiting human review
   const pendingReviews = recentInvestigations.filter((inv) =>
@@ -164,20 +165,20 @@ export function OverviewView({
       <div className="overview-stats-grid" role="region" aria-label="Investigation Statistics">
         <div className="card stat-card">
           <small className="stat-label">Total Investigations</small>
-          <b className="stat-value">{loadingOverview ? '—' : totalInvCount}</b>
+          <b className="stat-value">{loadingOverview || totalInvCount === null ? '—' : totalInvCount}</b>
         </div>
         <div className="card stat-card">
           <small className="stat-label">Evidence Items Collected</small>
-          <b className="stat-value">{loadingOverview ? '—' : totalEvidenceCount}</b>
+          <b className="stat-value">{loadingOverview || totalEvidenceCount === null ? '—' : totalEvidenceCount}</b>
         </div>
         <div className="card stat-card">
-          <small className="stat-label">Claims Supported</small>
-          <b className="stat-value">{loadingOverview ? '—' : (supportedClaimsPct > 0 ? `${supportedClaimsPct}%` : '—')}</b>
+          <small className="stat-label">Claims Supported (Active)</small>
+          <b className="stat-value">{loadingOverview || supportedClaimsPct === null ? '—' : `${supportedClaimsPct}%`}</b>
         </div>
         <div className="card stat-card">
           <small className="stat-label">Stable Decisions</small>
           <b className="stat-value">
-            {loadingOverview ? '—' : (totalDecisionsCount > 0 ? `${stableDecisionsCount} / ${totalDecisionsCount}` : `${stableDecisionsCount} verified`)}
+            {loadingOverview || totalDecisionsCount === null ? '—' : (totalDecisionsCount > 0 ? `${stableDecisionsCount} / ${totalDecisionsCount}` : '0')}
           </b>
         </div>
       </div>

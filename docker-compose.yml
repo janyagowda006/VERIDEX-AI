@@ -1,14 +1,12 @@
-version: '3.8'
-
 services:
   postgres:
     image: postgres:16-alpine
     container_name: veridex-postgres
-    restart: always
+    restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-veridex}
       POSTGRES_USER: ${POSTGRES_USER:-veridex}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-veridex_pass}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
     ports:
       - "${POSTGRES_PORT:-5435}:5432"
     volumes:
@@ -24,14 +22,16 @@ services:
       context: ./backend
       dockerfile: Dockerfile
     container_name: veridex-backend
-    restart: always
+    restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-veridex}:${POSTGRES_PASSWORD:-veridex_pass}@postgres:5432/${POSTGRES_DB:-veridex}
-      SECRET_KEY: ${SECRET_KEY:-veridex_super_secret_jwt_key_change_in_production_32bytes!}
-      ALGORITHM: HS256
-      LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+      ENVIRONMENT: ${ENVIRONMENT:-production}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-veridex}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}@postgres:5432/${POSTGRES_DB:-veridex}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET must be set (>= 32 random chars)}
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3000}
     ports:
-      - "8000:8000"
+      - "${BACKEND_PORT:-8000}:8000"
     depends_on:
       postgres:
         condition: service_healthy
@@ -40,10 +40,12 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
     container_name: veridex-frontend
-    restart: always
+    restart: unless-stopped
     ports:
-      - "3000:80"
+      - "${FRONTEND_PORT:-3000}:80"
     depends_on:
       - backend
 

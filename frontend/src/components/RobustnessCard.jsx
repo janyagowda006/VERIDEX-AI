@@ -102,14 +102,18 @@ export function RobustnessCard({
   const shiftPresets = [5, 10, 15, 20, 25, 30];
 
   const handleReassessSubmit = async (shiftVal = selectedShift) => {
-    const targetInvId = investigationId || "inv_mock_123456";
+    const cleanInvId = typeof investigationId === 'string' ? investigationId.trim() : '';
+    if (!cleanInvId) {
+      setReassessError("Cannot reassess robustness: a valid investigation ID is required.");
+      return;
+    }
     setReassessLoading(true);
     setReassessError(null);
     try {
-      const res = await reassessInvestigation(targetInvId, shiftVal, useMock);
+      const res = await reassessInvestigation(cleanInvId, shiftVal, useMock);
       setReassessResult(res);
     } catch (err) {
-      setReassessError(err.message || "Unable to reassess investigation. Please try again.");
+      setReassessError(err.detail || err.message || "Unable to reassess investigation. Please try again.");
     } finally {
       setReassessLoading(false);
     }

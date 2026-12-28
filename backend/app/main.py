@@ -1,8 +1,11 @@
 import os
+import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import Optional
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from app.core.config import (
     settings,
     normalize_environment,
@@ -11,8 +14,21 @@ from app.core.config import (
     validate_database_configuration,
     validate_jwt_secret_configuration,
 )
+from app.core.logging import (
+    SlidingWindowRateLimiter,
+    configure_structured_logging,
+    request_id_var,
+    sanitize_request_id,
+)
 from app.api.routes import router as api_router
-from app.core.db import get_db
+from app.core.db import engine, get_db
+
+_obs_logger = configure_structured_logging()
+
+_RATE_LIMITED_PATHS = {
+    "/api/auth/login": "login_rate_limiter",
+    "/api/ask": "ask_rate_limiter",
+}
 
 
 def _app_setting(app: FastAPI, name: str):
@@ -37,7 +53,11 @@ async def lifespan(app: FastAPI):
     app.state.ENVIRONMENT = env
     app.state.JWT_SECRET = secret
     app.state.DATABASE_URL = db_url
-    yield
+    try:
+        yield
+    finally:
+        if get_db not in app.dependency_overrides:
+            engine.dispose()
 
 
 def create_app(
@@ -76,6 +96,61 @@ def create_app(
     if allow_local_db is not None:
         app_instance.state.ALLOW_LOCAL_DB_IN_PROD = allow_local_db
 
+    app_instance.state.login_rate_limiter = SlidingWindowRateLimiter(max_requests=60, window_seconds=60)
+    app_instance.state.ask_rate_limiter = SlidingWindowRateLimiter(max_requests=30, window_seconds=60)
+
+    @app_instance.middleware("http")
+    async def request_correlation_and_rate_limit(request: Request, call_next):
+        req_id = sanitize_request_id(request.headers.get("X-Request-ID")) or uuid.uuid4().hex
+        token = request_id_var.set(req_id)
+        start = time.perf_counter()
+        try:
+            # Enforce bounded sliding-window rate limits on sensitive POST endpoints
+            if request.method == "POST" and request.url.path in _RATE_LIMITED_PATHS:
+                if getattr(request.app.state, "DISABLE_RATE_LIMIT", False) is not True:
+                    limiter: SlidingWindowRateLimiter = getattr(request.app.state, _RATE_LIMITED_PATHS[request.url.path])
+                    client_ip = request.client.host if request.client else "unknown"
+                    allowed, retry_after = limiter.check(client_ip, request.url.path)
+                    if not allowed:
+                        resp = JSONResponse(
+                            status_code=429,
+                            content={
+                                "detail": "Rate limit exceeded. Please retry later.",
+                                "request_id": req_id,
+                            },
+                            headers={"Retry-After": str(retry_after), "X-Request-ID": req_id},
+                        )
+                        return resp
+
+            response = await call_next(request)
+            response.headers["X-Request-ID"] = req_id
+            elapsed_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            _obs_logger.info(
+                "http_request method=%s path=%s status=%s duration_ms=%.2f",
+                request.method,
+                request.url.path,
+                response.status_code,
+                elapsed_ms,
+            )
+            return response
+        finally:
+            request_id_var.reset(token)
+
+    @app_instance.exception_handler(Exception)
+    async def sanitized_unhandled_exception_handler(request: Request, exc: Exception):
+        req_id = request_id_var.get("-")
+        _obs_logger.error(
+            "unhandled_exception method=%s path=%s exc_type=%s",
+            request.method,
+            request.url.path,
+            type(exc).__name__,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error", "request_id": req_id},
+            headers={"X-Request-ID": req_id} if req_id != "-" else {},
+        )
+
     # Configure CORS Middleware (TASK-BE-01)
     app_instance.add_middleware(
         CORSMiddleware,
@@ -83,7 +158,7 @@ def create_app(
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
         allow_headers=["*"],
-        expose_headers=["Content-Disposition"]
+        expose_headers=["Content-Disposition", "X-Request-ID"]
     )
 
     # Include API routes

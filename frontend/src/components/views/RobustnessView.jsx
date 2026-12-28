@@ -74,12 +74,14 @@ export function RobustnessView({
     );
   }
 
-  const topCandidate = rankings[0]?.region
+  // C13 standardized ranking contract: prefer candidate_id over legacy keys
+  const topCandidate = rankings[0]?.candidate_id
+    || rankings[0]?.region
     || rankings[0]?.candidate
     || recommendation?.action_title?.replace(/^Prioritize\s+/i, '')
-    || 'Leading Candidate';
+    || 'No ranked candidate';
 
-  const status = robustness.status || 'STABLE';
+  const status = robustness.status || 'INSUFFICIENT_EVIDENCE';
   const statusBadgeClass = status === 'STABLE'
     ? 'b-ok'
     : status === 'SENSITIVE'
@@ -186,7 +188,7 @@ export function RobustnessView({
             <div className="review-message message-success" style={{ marginTop: '0.75rem' }}>
               <span className="msg-icon" aria-hidden="true">✓</span>
               <span>
-                Robustness re-assessed at ±{shiftPct}% perturbation: status is <strong>{reassessResult.robustness?.status}</strong>.
+                Robustness re-assessed (shift parameter: {shiftPct}%): status is <strong>{reassessResult.robustness?.status || 'INSUFFICIENT_EVIDENCE'}</strong>.
               </span>
             </div>
           )}
@@ -233,8 +235,8 @@ export function RobustnessView({
       {/* Human Review & Approval Integration */}
       <div className="decision-approval-container">
         <HumanReviewPanel
-          key={invId || 'inv_active'}
-          investigationId={invId || 'inv_active'}
+          key={invId || 'no_investigation'}
+          investigationId={invId}
           investigationStatus={
             activeData?.status || (status === 'SENSITIVE' ? 'REQUIRES_REVIEW' : 'COMPLETED')
           }
@@ -242,7 +244,7 @@ export function RobustnessView({
           reviewCount={activeData?.review_count || 0}
           useMock={useMock}
           currentUser={currentUser}
-          ownerId={activeData?.owner_id || activeData?.metadata?.owner_id || 'usr_analyst_01'}
+          ownerId={activeData?.owner_id || activeData?.metadata?.owner_id || null}
         />
       </div>
 

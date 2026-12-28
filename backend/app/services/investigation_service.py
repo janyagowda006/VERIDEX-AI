@@ -127,6 +127,7 @@ class InvestigationService:
         response: Optional[AskResponse] = None,
         investigation_id: Optional[str] = None,
         owner_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
         **kwargs
     ) -> Investigation:
         """
@@ -235,6 +236,7 @@ class InvestigationService:
                     result_json=result_json_str,
                     error_message=err_msg,
                     owner_id=owner_id,
+                    workspace_id=workspace_id,
                     answer=resp.answer,
                     claims_json=claims_json,
                     evidence_json=evidence_json,
@@ -484,7 +486,8 @@ class InvestigationService:
             tool_calls_count=investigation.tool_calls_count or 0,
             evidence_count=investigation.evidence_count or 0,
             claims_count=investigation.claims_count or 0,
-            owner_id=investigation.owner_id
+            owner_id=investigation.owner_id,
+            workspace_id=investigation.workspace_id
         )
 
 
@@ -554,7 +557,8 @@ class InvestigationService:
             tool_calls_count=inv.tool_calls_count or 0,
             evidence_count=inv.evidence_count or 0,
             claims_count=inv.claims_count or 0,
-            owner_id=inv.owner_id
+            owner_id=inv.owner_id,
+            workspace_id=inv.workspace_id
         )
 
     @classmethod
@@ -568,6 +572,7 @@ class InvestigationService:
         status: Optional[str] = None,
         robustness_status: Optional[str] = None,
         owner_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
         **kwargs
     ) -> List[Investigation]:
         """
@@ -603,6 +608,9 @@ class InvestigationService:
 
         if owner_id:
             query = query.filter(Investigation.owner_id == owner_id)
+
+        if workspace_id:
+            query = query.filter(Investigation.workspace_id == workspace_id)
 
         if search and str(search).strip():
             term = f"%{str(search).strip()}%"
@@ -825,8 +833,17 @@ class InvestigationService:
         )
 
     @classmethod
-    def get_metrics_summary(cls, db: Session, owner_id: Optional[str] = None) -> InvestigationMetricsSummary:
-        inv_filter = [Investigation.owner_id == owner_id] if owner_id else []
+    def get_metrics_summary(
+        cls,
+        db: Session,
+        owner_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
+    ) -> InvestigationMetricsSummary:
+        inv_filter = []
+        if owner_id:
+            inv_filter.append(Investigation.owner_id == owner_id)
+        if workspace_id:
+            inv_filter.append(Investigation.workspace_id == workspace_id)
 
         total_investigations = (
             db.query(func.count(Investigation.investigation_id))
@@ -835,11 +852,11 @@ class InvestigationService:
             or 0
         )
 
-        if owner_id:
+        if inv_filter:
             total_reviews = (
                 db.query(func.count(InvestigationReview.review_id))
                 .join(Investigation, InvestigationReview.investigation_id == Investigation.investigation_id)
-                .filter(Investigation.owner_id == owner_id)
+                .filter(*inv_filter)
                 .scalar()
                 or 0
             )
@@ -867,11 +884,11 @@ class InvestigationService:
             "REJECTED": 0,
             "FLAGGED": 0
         }
-        if owner_id:
+        if inv_filter:
             review_rows = (
                 db.query(InvestigationReview.review_status, func.count(InvestigationReview.review_id))
                 .join(Investigation, InvestigationReview.investigation_id == Investigation.investigation_id)
-                .filter(Investigation.owner_id == owner_id)
+                .filter(*inv_filter)
                 .group_by(InvestigationReview.review_status)
                 .all()
             )

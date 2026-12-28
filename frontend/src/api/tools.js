@@ -70,17 +70,26 @@ export async function getSqlSchema(signal = null) {
 }
 
 /**
- * Executes a safe, read-only SQL query against the connected database (Admin only).
+ * Executes a safe, read-only SQL query against the connected database (ANALYST / ADMIN).
  * Connects to POST /api/tools/sql-query
  *
- * @param {string} query
- * @param {AbortSignal|null} signal
+ * @param {string} query - SQL SELECT query string
+ * @param {AbortSignal|null} signal - Optional abort signal
+ * @param {number} maxRows - Maximum number of rows to return (1..1000, default 100)
  * @returns {Promise<Object>} SQLQueryResult
  */
-export async function runSqlQuery(query, signal = null) {
+export async function runSqlQuery(query, signal = null, maxRows = 100) {
+  const sql = typeof query === 'string' ? query.trim() : '';
+  if (!sql) {
+    throw new Error('A SQL query string is required.');
+  }
+  const limit = Number(maxRows);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) {
+    throw new Error('max_rows must be an integer between 1 and 1000.');
+  }
   return await apiRequest('/api/tools/sql-query', {
     method: 'POST',
-    body: { query: query.trim() },
+    body: { sql, max_rows: limit },
     signal
   });
 }

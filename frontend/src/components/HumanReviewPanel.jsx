@@ -8,10 +8,10 @@ export function HumanReviewPanel({
   reviewCount = 0,
   useMock = false,
   currentUser = null,
-  ownerId = null
+  ownerId = null,
+  onReviewSubmitted = null
 }) {
   const [reviewStatus, setReviewStatus] = useState('');
-  const [reviewerId, setReviewerId] = useState(() => currentUser?.user_id || currentUser?.full_name || '');
   const [reviewNotes, setReviewNotes] = useState('');
 
   const [reviewLoading, setReviewLoading] = useState(false);
@@ -21,71 +21,114 @@ export function HumanReviewPanel({
   const [currentLatestReview, setCurrentLatestReview] = useState(latestReview);
   const [currentReviewCount, setCurrentReviewCount] = useState(reviewCount);
 
-  // Sync reviewerId if currentUser changes
   React.useEffect(() => {
-    if (currentUser?.user_id) {
-      setReviewerId(currentUser.user_id);
-    }
-  }, [currentUser]);
+    setCurrentLatestReview(latestReview);
+    setCurrentReviewCount(reviewCount);
+    setReviewError(null);
+    setReviewSuccess(null);
+  }, [investigationId, latestReview, reviewCount]);
+
+  const authenticatedUserId = typeof currentUser?.user_id === 'string' ? currentUser.user_id.trim() : '';
+  const hasAuthenticatedIdentity = Boolean(authenticatedUserId);
+  const cleanInvestigationId = typeof investigationId === 'string' ? investigationId.trim() : '';
+  const hasValidInvestigationId = Boolean(cleanInvestigationId);
 
   const isCompletedOrReviewable = investigationStatus !== 'IN_PROGRESS' && investigationStatus !== 'FAILED';
   const isFailed = investigationStatus === 'FAILED';
   const isRequiresReview = investigationStatus === 'REQUIRES_REVIEW';
 
-  const userRole = currentUser?.role || 'ANALYST';
-  const canUserReview = userRole === 'REVIEWER' || userRole === 'ADMIN';
+  const userRole = currentUser?.role || null;
+  const canUserReview = hasAuthenticatedIdentity && (userRole === 'REVIEWER' || userRole === 'ADMIN');
   const isSelfReview = Boolean(
-    canUserReview && currentUser?.user_id && ownerId && currentUser.user_id === ownerId
+    canUserReview && ownerId && authenticatedUserId === ownerId
   );
-  const formDisabled = reviewLoading || !canUserReview || isSelfReview;
+  const formDisabled = reviewLoading || !canUserReview || isSelfReview || !hasValidInvestigationId || useMock;
+
+  const formatReviewError = (err) => {
+    if (err?.status === 401) {
+      return 'Authentication required (HTTP 401). Please sign in again to submit a review.';
+    }
+    if (err?.status === 403) {
+      return err.detail || 'Forbidden (HTTP 403). You are not authorized to review this investigation.';
+    }
+    if (err?.status === 404) {
+      return err.detail || `Investigation '${cleanInvestigationId}' was not found (HTTP 404).`;
+    }
+    return err?.detail || err?.message || 'Unable to submit review decision. Please try again.';
+  };
 
   const handleReviewSubmit = async (e) => {
     e.preventDefault();
-    if (formDisabled) return;
+    if (reviewLoading) return;
     setReviewError(null);
     setReviewSuccess(null);
 
-    // Form validation
+    if (!hasAuthenticatedIdentity) {
+      setReviewError('Authenticated reviewer identity is unavailable. Please sign in before submitting a review.');
+      return;
+    }
+
+    if (!canUserReview) {
+      setReviewError('Review privileges required. Only REVIEWER or ADMIN accounts may submit reviews.');
+      return;
+    }
+
+    if (isSelfReview) {
+      setReviewError('Self-Review Blocked: You cannot review an investigation you initiated.');
+      return;
+    }
+
+    if (!hasValidInvestigationId) {
+      setReviewError('Cannot submit review: a valid investigation ID is required.');
+      return;
+    }
+
     if (!reviewStatus) {
-      setReviewError("Please select a review decision (APPROVED, REJECTED, or FLAGGED).");
-      return;
-    }
-
-    const trimmedReviewerId = reviewerId.trim();
-    if (!trimmedReviewerId) {
-      setReviewError("Reviewer ID is required and cannot be empty or whitespace only.");
-      return;
-    }
-
-    if (trimmedReviewerId.length > 64) {
-      setReviewError("Reviewer ID cannot exceed 64 characters.");
+      setReviewError('Please select a review decision (APPROVED, REJECTED, or FLAGGED).');
       return;
     }
 
     if (reviewNotes.length > 2000) {
-      setReviewError("Review notes cannot exceed 2000 characters.");
+      setReviewError('Review notes cannot exceed 2000 characters.');
       return;
     }
 
-    const targetInvId = investigationId || "inv_mock_123456";
     setReviewLoading(true);
 
     try {
       const result = await submitReview(
-        targetInvId,
+        cleanInvestigationId,
         reviewStatus,
-        trimmedReviewerId,
+        null,
         reviewNotes.trim() || null,
-        useMock
+        false
       );
 
-      setCurrentLatestReview(result);
-      setCurrentReviewCount((prev) => prev + 1);
-      setReviewSuccess(`Review decision successfully recorded as '${result.review_status}'.`);
+      // Synchronize strictly from authoritative backend InvestigationDetailResponse
+      const recordedStatus = result?.review_status || result?.latest_review?.review_status || null;
+      const syncedLatest = result?.latest_review || (result?.review_id ? result : null);
+      if (syncedLatest) {
+        setCurrentLatestReview(syncedLatest);
+      }
+      if (typeof result?.review_count === 'number') {
+        setCurrentReviewCount(result.review_count);
+      } else if (Array.isArray(result?.reviews)) {
+        setCurrentReviewCount(result.reviews.length);
+      }
+
+      if (!recordedStatus) {
+        setReviewError('Server response did not confirm a recorded review status.');
+        return;
+      }
+
+      setReviewSuccess(`Review decision successfully recorded as '${recordedStatus}'.`);
       setReviewStatus('');
       setReviewNotes('');
+      if (typeof onReviewSubmitted === 'function') {
+        onReviewSubmitted(result);
+      }
     } catch (err) {
-      setReviewError(err.message || "Unable to submit review decision. Please try again.");
+      setReviewError(formatReviewError(err));
     } finally {
       setReviewLoading(false);
     }
@@ -119,12 +162,30 @@ export function HumanReviewPanel({
         </div>
       )}
 
-      {/* RBAC Warning Banners */}
-      {!canUserReview && (
+      {/* Auth & RBAC Warning Banners */}
+      {!hasAuthenticatedIdentity && (
+        <div className="review-alert-banner rbac-warning-banner" role="alert" style={{ backgroundColor: 'var(--bg-card-subtle)', borderColor: 'var(--border-medium)', color: 'var(--text-secondary)' }}>
+          <span className="alert-icon" aria-hidden="true">🔒</span>
+          <div>
+            <strong>Authenticated Identity Unavailable:</strong> Sign in with an authorized <code>REVIEWER</code> or <code>ADMIN</code> account to submit reviews.
+          </div>
+        </div>
+      )}
+
+      {hasAuthenticatedIdentity && !canUserReview && (
         <div className="review-alert-banner rbac-warning-banner" style={{ backgroundColor: 'var(--bg-card-subtle)', borderColor: 'var(--border-medium)', color: 'var(--text-secondary)' }}>
           <span className="alert-icon" aria-hidden="true">🔒</span>
           <div>
             <strong>Review Privileges Required:</strong> Your role (<code>{userRole}</code>) has read-only access. HITL reviews require <code>REVIEWER</code> or <code>ADMIN</code> role.
+          </div>
+        </div>
+      )}
+
+      {!hasValidInvestigationId && (
+        <div className="review-alert-banner" role="alert">
+          <span className="alert-icon" aria-hidden="true">⚠️</span>
+          <div>
+            <strong>Investigation ID Unavailable:</strong> Save or open a persisted investigation before submitting a human review.
           </div>
         </div>
       )}
@@ -151,7 +212,7 @@ export function HumanReviewPanel({
                 type="button"
                 className={`decision-btn btn-approved ${reviewStatus === 'APPROVED' ? 'active' : ''}`}
                 onClick={() => setReviewStatus('APPROVED')}
-                disabled={reviewLoading}
+                disabled={formDisabled}
               >
                 <span className="btn-icon" aria-hidden="true">✓</span>
                 APPROVED
@@ -160,7 +221,7 @@ export function HumanReviewPanel({
                 type="button"
                 className={`decision-btn btn-rejected ${reviewStatus === 'REJECTED' ? 'active' : ''}`}
                 onClick={() => setReviewStatus('REJECTED')}
-                disabled={reviewLoading}
+                disabled={formDisabled}
               >
                 <span className="btn-icon" aria-hidden="true">✕</span>
                 REJECTED
@@ -169,7 +230,7 @@ export function HumanReviewPanel({
                 type="button"
                 className={`decision-btn btn-flagged ${reviewStatus === 'FLAGGED' ? 'active' : ''}`}
                 onClick={() => setReviewStatus('FLAGGED')}
-                disabled={reviewLoading}
+                disabled={formDisabled}
               >
                 <span className="btn-icon" aria-hidden="true">⚑</span>
                 FLAGGED
@@ -177,24 +238,26 @@ export function HumanReviewPanel({
             </div>
           </div>
 
-          {/* Reviewer ID Input */}
+          {/* Authenticated Reviewer Identity (Read-Only) */}
           <div className="form-group">
-            <label htmlFor="reviewerIdInput" className="field-label">
-              Reviewer ID <span className="required-star">*</span>
-            </label>
-            <input
-              id="reviewerIdInput"
-              type="text"
+            <label className="field-label">Authenticated Reviewer</label>
+            <div
               className="review-text-input"
-              value={reviewerId}
-              onChange={(e) => setReviewerId(e.target.value)}
-              placeholder="e.g. analyst_gagan"
-              maxLength={64}
-              disabled={reviewLoading}
-              required
-            />
+              aria-readonly="true"
+              data-testid="authenticated-reviewer-display"
+              style={{ opacity: hasAuthenticatedIdentity ? 1 : 0.7 }}
+            >
+              {hasAuthenticatedIdentity ? (
+                <>
+                  <strong>{currentUser?.full_name || currentUser?.email || authenticatedUserId}</strong>{' '}
+                  (<code>{authenticatedUserId}</code> · <code>{userRole}</code>)
+                </>
+              ) : (
+                'Unavailable — sign in required'
+              )}
+            </div>
             <span className="field-helper-text">
-              Recorded as audit metadata; authentication is handled outside this workflow.
+              Derived automatically from your authenticated session and enforced server-side.
             </span>
           </div>
 
@@ -215,7 +278,7 @@ export function HumanReviewPanel({
               value={reviewNotes}
               onChange={(e) => setReviewNotes(e.target.value.slice(0, 2000))}
               placeholder="Add evidence verification details, domain context, or rationale..."
-              disabled={reviewLoading}
+              disabled={formDisabled}
             />
           </div>
 
@@ -239,7 +302,7 @@ export function HumanReviewPanel({
             <button
               type="submit"
               className="submit-review-btn"
-              disabled={formDisabled || !reviewStatus || !reviewerId.trim()}
+              disabled={formDisabled || !reviewStatus}
             >
               {reviewLoading ? (
                 <>

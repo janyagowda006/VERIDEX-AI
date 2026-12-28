@@ -7,6 +7,11 @@ from app.core.config import settings, normalize_environment, SECURE_ENVIRONMENTS
 from app.core.db import get_db
 from app.core.auth import decode_access_token, get_password_hash
 from app.models.user import User
+from app.schemas.authorization import AuthorizedDataContext, WorkspaceContext
+from app.services.workspace_service import (
+    resolve_authorized_data_context,
+    resolve_workspace_context,
+)
 
 security_scheme = HTTPBearer(auto_error=False)
 
@@ -242,3 +247,31 @@ def require_roles(*allowed_roles: str):
             detail=f"User with role '{current_user.role}' is not authorized to access this resource."
         )
     return dependency
+
+
+def get_active_workspace(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> WorkspaceContext:
+    """
+    Resolves and authorizes the caller's active workspace server-side.
+    Any X-Workspace-Id header or workspace_id query parameter is treated strictly
+    as an untrusted ID verified against WorkspaceMember.
+    """
+    raw_ws_id = request.headers.get("X-Workspace-Id") or request.query_params.get("workspace_id")
+    return resolve_workspace_context(db, current_user, workspace_id=raw_ws_id)
+
+
+def get_authorized_data_context(
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN")),
+) -> AuthorizedDataContext:
+    """
+    Canonical server-resolved C4 AuthorizedDataContext dependency backed by
+    Workspace, WorkspaceMember, and DatasetRegistry.
+    Never trusts client- or LLM-supplied allowed_tables or core_tables_enabled.
+    """
+    raw_ws_id = request.headers.get("X-Workspace-Id") or request.query_params.get("workspace_id")
+    return resolve_authorized_data_context(db, current_user, workspace_id=raw_ws_id)

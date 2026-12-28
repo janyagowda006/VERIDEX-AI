@@ -1,6 +1,7 @@
+import inspect
 import time
 import logging
-from typing import List, Optional
+from typing import Any, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status, Request, File, UploadFile
 from fastapi.responses import Response, JSONResponse
 from sqlalchemy.orm import Session
@@ -16,8 +17,14 @@ from app.tools.sql_tool import execute_read_only_sql
 from app.schemas.sql_tool import SQLQueryRequest, SQLQueryResult, SchemaContext
 from app.schemas.ai import AskRequest, AskResponse
 from app.schemas.auth import LoginRequest, Token, UserRead
-from app.schemas.data_upload import DataSourceUploadResponse
-from app.services.data_ingestion import process_uploaded_dataset
+from app.schemas.authorization import AuthorizedDataContext, WorkspaceContext
+from app.schemas.data_upload import DataSourceUploadResponse, DatasetSummary
+from app.services.data_ingestion import (
+    delete_dataset,
+    list_workspace_datasets,
+    process_uploaded_dataset,
+)
+from app.services.workspace_service import list_user_workspaces, resolve_workspace_context
 from app.schemas.investigation import (
     InvestigationSummary,
     InvestigationDetailResponse,
@@ -44,6 +51,8 @@ from app.ai.provider import BaseLLMProvider, get_llm_provider
 from app.ai.orchestrator import run_investigation_loop
 from app.core.auth import verify_password, create_access_token
 from app.api.deps import (
+    get_active_workspace,
+    get_authorized_data_context,
     get_current_user,
     require_roles,
     seed_default_users_if_needed,
@@ -218,28 +227,92 @@ def db_status_check(
         }
 
 
+@router.get("/api/workspaces", response_model=List[WorkspaceContext])
+def list_authorized_workspaces(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Lists workspaces where the authenticated user holds membership."""
+    return list_user_workspaces(db, current_user)
+
+
 @router.post("/api/tools/sql-query", response_model=SQLQueryResult)
 def run_sql_query_tool(
     request: SQLQueryRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles("ANALYST", "ADMIN"))
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN")),
+    auth_context: AuthorizedDataContext = Depends(get_authorized_data_context),
 ):
     """
-    Tool endpoint executing read-only SQL queries against business database.
+    Tool endpoint executing read-only SQL queries against authorized tables only.
+    Preserves request.max_rows and enforces server-resolved C4 context.
     """
-    return execute_read_only_sql(request.sql, db)
+    _ = current_user
+    if not auth_context or not auth_context.allowed_tables:
+        return SQLQueryResult(
+            success=False,
+            sql=request.sql,
+            data=None,
+            columns=None,
+            row_count=0,
+            metadata=None,
+            error_type="UNAUTHORIZED_TABLE",
+            error_message="No analytical tables are authorized in the active workspace.",
+        )
+
+    sig = inspect.signature(execute_read_only_sql)
+    if "auth_context" in sig.parameters:
+        return execute_read_only_sql(db, request, auth_context=auth_context)
+    return execute_read_only_sql(db, request)
 
 
 @router.get("/api/tools/sql-schema", response_model=SchemaContext)
 @router.get("/api/tools/schema", response_model=SchemaContext)
 def get_sql_schema_tool(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles("ANALYST", "ADMIN"))
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN")),
+    auth_context: AuthorizedDataContext = Depends(get_authorized_data_context),
 ):
     """
-    Tool endpoint returning dynamic database schema context.
+    Tool endpoint returning C4-authorized database schema context.
     """
-    return get_database_schema(db)
+    _ = current_user
+    return get_database_schema(db, auth_context=auth_context)
+
+
+@router.get("/api/data-sources", response_model=List[DatasetSummary])
+def list_data_sources(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("ANALYST", "REVIEWER", "AUDITOR", "ADMIN")),
+    workspace: WorkspaceContext = Depends(get_active_workspace),
+):
+    """Lists persisted datasets scoped strictly to the caller's authorized workspace."""
+    _ = current_user
+    return [DatasetSummary(**row) for row in list_workspace_datasets(db, workspace.workspace_id)]
+
+
+@router.delete("/api/data-sources/{dataset_id}")
+def delete_data_source(
+    dataset_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN")),
+    workspace: WorkspaceContext = Depends(get_active_workspace),
+):
+    """Deletes a workspace-scoped dataset registry entry and drops its uploaded table."""
+    try:
+        return delete_dataset(
+            db=db,
+            dataset_id=dataset_id,
+            workspace_id=workspace.workspace_id,
+            actor_user_id=current_user.user_id,
+            actor_role=current_user.role,
+        )
+    except LookupError as err:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(err))
+    except PermissionError as err:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(err))
+    except ValueError as err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err))
 
 
 @router.post("/api/data-sources/upload", response_model=DataSourceUploadResponse, status_code=status.HTTP_201_CREATED)
@@ -248,10 +321,12 @@ def get_sql_schema_tool(
 async def upload_data_source_file(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles("ANALYST", "ADMIN"))
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN")),
+    workspace: WorkspaceContext = Depends(get_active_workspace),
 ):
     """
     Dynamic data ingestion endpoint accepting CSV (.csv) or Excel (.xlsx, .xls) multipart file uploads.
+    Registers uploaded dataset(s) atomically inside the caller's authorized workspace.
     """
     if not file or not file.filename:
         raise HTTPException(
@@ -264,7 +339,10 @@ async def upload_data_source_file(
         res_dict = process_uploaded_dataset(
             file_bytes=content,
             filename=file.filename,
-            db=db
+            db=db,
+            workspace_id=workspace.workspace_id,
+            owner_id=current_user.user_id,
+            content_type=file.content_type,
         )
         return DataSourceUploadResponse(**res_dict)
     except ValueError as val_err:
@@ -273,9 +351,10 @@ async def upload_data_source_file(
             detail=str(val_err)
         )
     except Exception as exc:
+        logger.warning("File ingestion execution failed (%s).", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"File ingestion execution error: {str(exc)}"
+            detail="File ingestion failed due to an internal error."
         )
 
 
@@ -303,7 +382,8 @@ def decompose_metric_change(
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Decomposition error: {str(e)}")
+        logger.exception("Decomposition error: %s", e)
+        raise HTTPException(status_code=500, detail="Decomposition calculation failed due to an internal server error.")
 
 
 @router.post("/tools/campaign-impact", response_model=CampaignImpactResponse)
@@ -326,7 +406,8 @@ def evaluate_campaign_impact(
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Campaign impact error: {str(e)}")
+        logger.exception("Campaign impact error: %s", e)
+        raise HTTPException(status_code=500, detail="Campaign impact calculation failed due to an internal server error.")
 
 
 @router.post("/verify", response_model=VerificationResponse)
@@ -348,7 +429,8 @@ def verify_llm_answer(
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Verification error: {str(e)}")
+        logger.exception("Verification error: %s", e)
+        raise HTTPException(status_code=500, detail="Claim verification failed due to an internal server error.")
 
 
 @router.post("/api/ask", response_model=AskResponse)
@@ -357,7 +439,8 @@ def ask_business_question(
     req: Request = None,
     db: Session = Depends(get_db),
     provider: BaseLLMProvider = Depends(get_llm_provider),
-    current_user: User = Depends(require_roles("ANALYST", "ADMIN"))
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN")),
+    auth_context: AuthorizedDataContext = Depends(get_authorized_data_context),
 ):
     """
     Natural language decision intelligence endpoint.
@@ -376,6 +459,11 @@ def ask_business_question(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Unauthorized: Cannot append turns to an investigation owned by another user."
             )
+        if inv_record.workspace_id and inv_record.workspace_id != auth_context.workspace_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Unauthorized: Investigation does not belong to the active workspace."
+            )
 
         prior_turns = InvestigationService.list_recent_turns_for_investigation(db=db, investigation_id=request.investigation_id, limit=3)
         inv_id = request.investigation_id
@@ -383,13 +471,17 @@ def ask_business_question(
         inv_id = InvestigationService.generate_investigation_id()
 
     try:
-        response = run_investigation_loop(
-            question=request.question,
-            db=db,
-            provider=provider,
-            max_turns=request.max_turns or 3,
-            prior_turns=prior_turns
-        )
+        orch_sig = inspect.signature(run_investigation_loop)
+        orch_kwargs = {
+            "question": request.question,
+            "db": db,
+            "provider": provider,
+            "max_turns": request.max_turns or 3,
+            "prior_turns": prior_turns,
+        }
+        if "auth_context" in orch_sig.parameters:
+            orch_kwargs["auth_context"] = auth_context
+        response = run_investigation_loop(**orch_kwargs)
         end_time = time.perf_counter()
         exec_ms = (end_time - start_time) * 1000.0
 
@@ -410,7 +502,8 @@ def ask_business_question(
                 question=request.question,
                 response=response,
                 investigation_id=inv_id,
-                owner_id=owner_id
+                owner_id=owner_id,
+                workspace_id=auth_context.workspace_id,
             )
             response.metadata["investigation_id"] = inv.investigation_id
             response.investigation_id = inv.investigation_id
@@ -433,7 +526,8 @@ def ask_business_question(
         return response
 
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Investigation execution error: {str(exc)}")
+        logger.exception("Investigation execution error: %s", exc)
+        raise HTTPException(status_code=500, detail="Investigation execution failed due to an internal server error.")
 
 
 @router.get("/api/investigations", response_model=List[InvestigationSummary])
@@ -443,17 +537,23 @@ def list_investigations_history(
     search: Optional[str] = Query(default=None, description="Optional keyword search term over investigation question or ID."),
     status: Optional[str] = Query(default=None, description="Optional filter by investigation lifecycle status."),
     robustness_status: Optional[str] = Query(default=None, description="Optional filter by decision robustness status."),
+    workspace_id: Optional[str] = Query(default=None, description="Optional authorized workspace filter."),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("ANALYST", "REVIEWER", "AUDITOR", "ADMIN"))
 ):
     """
     Retrieves lightweight investigation summaries ordered newest-first (created_at DESC).
-    ANALYST users see only investigations they own.
+    ANALYST users see only investigations they own. Optional workspace_id is verified against membership.
     """
     if limit < 1 or limit > 100:
         raise HTTPException(status_code=400, detail=f"Pagination limit must be between 1 and 100, got {limit}.")
     if offset < 0:
         raise HTTPException(status_code=400, detail=f"Pagination offset must be non-negative, got {offset}.")
+
+    verified_ws_id: Optional[str] = None
+    if workspace_id:
+        ws_ctx = resolve_workspace_context(db, current_user, workspace_id=workspace_id)
+        verified_ws_id = ws_ctx.workspace_id
 
     owner_filter = current_user.user_id if current_user.role == "ANALYST" else None
     service = InvestigationService(db)
@@ -465,7 +565,8 @@ def list_investigations_history(
             search=search,
             status=status,
             robustness_status=robustness_status,
-            owner_id=owner_filter
+            owner_id=owner_filter,
+            workspace_id=verified_ws_id,
         )
         return [service.to_summary(r) for r in records]
     except (InvestigationValidationError, ValueError) as e:
@@ -486,6 +587,18 @@ def get_investigation_metrics_summary(
     return InvestigationService.get_metrics_summary(db=db, owner_id=owner_filter)
 
 
+def _authorize_investigation_workspace(db: Session, record: Any, current_user: User) -> None:
+    """
+    Enforces server-side workspace membership on single-investigation endpoints
+    using the canonical C4 workspace resolver. Never trusts client-supplied workspace IDs.
+    If the investigation belongs to a workspace, every caller (including REVIEWER/AUDITOR/ADMIN)
+    must hold verified WorkspaceMember membership; otherwise HTTP 403.
+    """
+    ws_id = getattr(record, "workspace_id", None)
+    if ws_id:
+        resolve_workspace_context(db, current_user, workspace_id=ws_id)
+
+
 @router.get("/api/investigations/{investigation_id}", response_model=InvestigationDetailResponse)
 def get_investigation_detail(
     investigation_id: str,
@@ -494,11 +607,13 @@ def get_investigation_detail(
 ):
     """
     Retrieves complete investigation details, including reconstructed AskResponse and full audit trail.
-    Enforces ownership isolation for ANALYST role.
+    Enforces workspace membership and ownership isolation for ANALYST role.
     """
     record = InvestigationService.get_investigation_by_id(db=db, investigation_id=investigation_id)
     if not record:
         raise HTTPException(status_code=404, detail=f"Investigation with ID '{investigation_id}' not found.")
+
+    _authorize_investigation_workspace(db, record, current_user)
 
     if current_user.role == "ANALYST" and record.owner_id != current_user.user_id:
         raise HTTPException(
@@ -527,6 +642,8 @@ def reassess_investigation_robustness(
     if not record:
         raise HTTPException(status_code=404, detail=f"Investigation with ID '{investigation_id}' not found.")
 
+    _authorize_investigation_workspace(db, record, current_user)
+
     if current_user.role == "ANALYST" and record.owner_id != current_user.user_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -546,7 +663,8 @@ def reassess_investigation_robustness(
         else:
             raise HTTPException(status_code=400, detail=err_str)
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Re-assessment execution error: {str(exc)}")
+        logger.warning("Re-assessment execution failed (%s).", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Re-assessment execution failed.")
 
 
 @router.post("/api/investigations/{investigation_id}/review", response_model=InvestigationDetailResponse)
@@ -575,6 +693,8 @@ def review_investigation(
     inv_rec = InvestigationService.get_investigation_by_id(db=db, investigation_id=investigation_id)
     if not inv_rec:
         raise HTTPException(status_code=404, detail=f"Investigation '{investigation_id}' not found.")
+
+    _authorize_investigation_workspace(db, inv_rec, current_user)
 
     if inv_rec.owner_id and inv_rec.owner_id == reviewer_user_id:
         raise HTTPException(
@@ -633,6 +753,8 @@ def get_investigation_report(
     if not record:
         raise HTTPException(status_code=404, detail=f"Investigation '{investigation_id}' not found.")
 
+    _authorize_investigation_workspace(db, record, current_user)
+
     if current_user.role == "ANALYST" and record.owner_id != current_user.user_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -663,6 +785,12 @@ def export_investigation_report(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Unsupported export format '{format}'. Supported formats are 'json' and 'markdown'."
         )
+
+    record = InvestigationService.get_investigation_by_id(db=db, investigation_id=investigation_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Investigation '{investigation_id}' not found.")
+
+    _authorize_investigation_workspace(db, record, current_user)
 
     try:
         if fmt == "json":

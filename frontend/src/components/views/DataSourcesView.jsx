@@ -1,6 +1,6 @@
 import React, { useState, useRef } from 'react';
 import './DataSourcesView.css';
-import { uploadDataSource } from '../../api/client.js';
+import { uploadDataset } from '../../api/client.js';
 
 // Prototype data sources dataset matching P["sources"]
 const PROTOTYPE_SOURCES = [
@@ -136,7 +136,7 @@ const PROTOTYPE_SOURCES = [
  * Reconstructed with 100% exact visual and functional fidelity to veridex-prototype-v2.html P["sources"].
  */
 export function DataSourcesView({
-  useMock = false,
+  useMock: _useMock = false,
   currentUser: _currentUser,
   onNavigate: _onNavigate
 }) {
@@ -181,8 +181,10 @@ export function DataSourcesView({
     setUploadError(null);
 
     try {
-      const res = await uploadDataSource(file, useMock);
+      const res = await uploadDataset(file);
       const isCsv = file.name.toLowerCase().endsWith('.csv');
+      const rowCount = res.row_count ?? res.rows_inserted ?? 0;
+      const columnCount = res.column_count ?? (Array.isArray(res.columns) ? res.columns.length : 0);
       const newSource = {
         n: file.name,
         ic: isCsv ? 'CSV' : 'XLS',
@@ -194,13 +196,13 @@ export function DataSourcesView({
         desc: `Uploaded dataset · table: ${res.table_name}`,
         kv: [
           ["table_name", res.table_name],
-          ["rows_inserted", String(res.rows_inserted || 0)],
-          ["columns", String(res.column_count || 0)],
+          ["row_count", String(rowCount)],
+          ["columns", String(columnCount)],
           ["uploaded", "Just now"]
         ],
         T: {
           [res.table_name]: {
-            r: String(res.rows_inserted || 0),
+            r: String(rowCount),
             c: (res.columns || []).map(col => [col, "text/numeric"])
           }
         }

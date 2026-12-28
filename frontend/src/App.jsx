@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { askQuestion, getInvestigationDetail } from './api/client.js';
+import { askQuestion, getInvestigationDetail, listWorkspaces } from './api/client.js';
 import { AuthProvider } from './context/AuthContext.jsx';
 import { useAuth } from './context/useAuth.js';
 import { LoginModal } from './components/LoginModal.jsx';
@@ -28,11 +28,31 @@ function AppWorkspace() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
-  // Live vs Mock mode: Live by default!
-  const [useMock, setUseMock] = useState(false);
+  // Production & live UI always executes against the authenticated backend API.
+  const useMock = false;
   const [selectedEvidenceId, setSelectedEvidenceId] = useState(null);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isAnalyticsOpen, setIsAnalyticsOpen] = useState(false);
+  const [workspaceName, setWorkspaceName] = useState('Workspace');
+
+  useEffect(() => {
+    let active = true;
+    listWorkspaces()
+      .then((wsList) => {
+        if (!active) return;
+        if (Array.isArray(wsList) && wsList.length > 0 && wsList[0]?.name) {
+          setWorkspaceName(wsList[0].name);
+        } else {
+          setWorkspaceName('No Workspace');
+        }
+      })
+      .catch(() => {
+        if (active) setWorkspaceName('Workspace Unavailable');
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentUser?.user_id]);
 
   // Theme state: respects localStorage preference, fallback to system preference
   const [theme, setTheme] = useState(() => {
@@ -84,19 +104,19 @@ function AppWorkspace() {
         setError(res.error);
       }
 
-      const targetInvId = res.investigation_id || res.metadata?.investigation_id || invIdToSend || "inv_active";
+      const targetInvId = res.investigation_id || res.metadata?.investigation_id || invIdToSend || null;
       const isContinuation = Boolean(!isNewInvestigation && invIdToSend && targetInvId === invIdToSend);
       const nextTurnNum = isContinuation ? turns.length + 1 : 1;
 
       const newTurnItem = {
-        turn_id: `turn_${targetInvId}_${nextTurnNum}`,
+        turn_id: `turn_${targetInvId || 'unsaved'}_${nextTurnNum}`,
         investigation_id: targetInvId,
         turn_number: nextTurnNum,
         question: res.question || question,
         answer: res.answer || "Investigation analysis completed.",
         evidence_count: res.evidence ? res.evidence.length : (res.metadata?.total_evidence_items || 0),
         tool_calls_count: res.tool_calls ? res.tool_calls.length : 1,
-        execution_time_ms: res.tool_calls?.[0]?.result?.metadata?.execution_time_ms || 14.2,
+        execution_time_ms: res.tool_calls?.[0]?.result?.metadata?.execution_time_ms ?? null,
         created_at: new Date().toISOString(),
         result_payload: res
       };
@@ -159,7 +179,7 @@ function AppWorkspace() {
           answer: t.answer,
           evidence_count: t.evidence_count ?? 0,
           tool_calls_count: t.tool_calls_count ?? 1,
-          execution_time_ms: t.execution_time_ms ?? 14.2,
+          execution_time_ms: t.execution_time_ms ?? null,
           created_at: t.created_at || new Date().toISOString(),
           result_payload: idx === fetchedTurns.length - 1 ? combinedData : {
             question: t.question,
@@ -179,7 +199,7 @@ function AppWorkspace() {
             answer: combinedData.answer || "Historical analysis summary",
             evidence_count: detail.evidence_count || (combinedData.evidence ? combinedData.evidence.length : 0),
             tool_calls_count: detail.tool_calls_count || 1,
-            execution_time_ms: detail.execution_time_ms || 14.2,
+            execution_time_ms: detail.execution_time_ms ?? null,
             created_at: detail.created_at || new Date().toISOString(),
             result_payload: combinedData
           }
@@ -228,7 +248,7 @@ function AppWorkspace() {
         activeView={activeView}
         onSelectView={setActiveView}
         currentUser={currentUser}
-        workspaceName="Acme Retail"
+        workspaceName={workspaceName}
         onLogout={logout}
       />
 
@@ -284,15 +304,10 @@ function AppWorkspace() {
 
             <div className="header-badges">
               <span className="badge badge-platform">AI Build Challenge 2026</span>
-              <button
-                type="button"
-                className={`mode-badge ${useMock ? 'mock' : 'live'}`}
-                onClick={() => setUseMock(!useMock)}
-                title="Toggle between Live Backend Mode and Offline Mock Mode"
-              >
+              <span className="mode-badge live" title="Connected to live VERIDEX backend API">
                 <span className="mode-dot" aria-hidden="true">●</span>
-                {useMock ? 'Mock Mode' : 'Live API Mode'}
-              </button>
+                Live API
+              </span>
             </div>
 
             {/* Authenticated User & Role Profile */}
@@ -341,12 +356,6 @@ function AppWorkspace() {
               loading={loading}
               error={error}
               useMock={useMock}
-              onToggleMock={(val) => {
-                setUseMock(val);
-                if (data?.question) {
-                  handleRunInvestigation(data.question, val, true);
-                }
-              }}
               selectedEvidenceId={selectedEvidenceId}
               onSelectEvidence={setSelectedEvidenceId}
               currentUser={currentUser}

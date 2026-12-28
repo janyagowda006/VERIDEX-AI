@@ -133,6 +133,14 @@ def test_schema_introspection_includes_uploaded_table(client, test_db_session):
     assert upload_res.status_code in (200, 201)
     table_name = upload_res.json()["table_name"]
 
-    schema_context = get_database_schema(test_db_session)
+    from app.schemas.authorization import AuthorizedDataContext
+
+    upload_ctx = AuthorizedDataContext(
+        workspace_id="ws_upload_test",
+        user_id="usr_upload_test",
+        allowed_tables=(table_name,),
+        core_tables_enabled=False,
+    )
+    schema_context = get_database_schema(test_db_session, auth_context=upload_ctx)
     table_names = [t.name for t in schema_context.tables]
-    assert table_name in table_names
+    assert table_names == [table_name]

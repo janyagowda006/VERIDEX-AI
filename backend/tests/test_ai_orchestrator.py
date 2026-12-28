@@ -19,7 +19,15 @@ def test_system_prompt_rendering(test_db_session):
     """
     Verifies system prompt formatting and schema context injection.
     """
-    schema = get_database_schema(test_db_session)
+    from app.schemas.authorization import AuthorizedDataContext
+
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
+    schema = get_database_schema(test_db_session, auth_context=ctx)
     formatted_text = format_schema_for_prompt(schema)
 
     assert "Table: customers" in formatted_text

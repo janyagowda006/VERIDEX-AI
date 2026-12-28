@@ -296,11 +296,19 @@ def test_end_to_end_persistence_fidelity_with_ask_response(test_db_session):
     assert inv_rec is not None
     assert inv_rec.investigation_id.startswith("inv_")
 
+    from app.schemas.authorization import AuthorizedDataContext
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
     response = run_investigation_loop(
         question=question,
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=ctx
     )
 
     updated_inv = InvestigationService.update_investigation_success(
@@ -339,11 +347,19 @@ def test_baseline_evaluator_metrics_regression_check(test_db_session):
     runner = BenchmarkRunner()
     provider = MockLLMProvider()
 
+    from app.schemas.authorization import AuthorizedDataContext
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
     report = runner.run_benchmark(
         db=test_db_session,
         provider=provider,
         max_turns=3,
-        provider_name="mock"
+        provider_name="mock",
+        auth_context=ctx
     )
 
     assert isinstance(report, BenchmarkReport)

@@ -4,10 +4,19 @@ import google.genai
 from fastapi.testclient import TestClient
 
 from app.main import app
+from app.api.deps import get_authorized_data_context
 from app.core.db import get_db
 from app.core.config import settings
 from app.schemas.ai import AskRequest
+from app.schemas.authorization import AuthorizedDataContext
 from app.schemas.evidence import EvidenceItem, EvidenceType, ClaimEvidence
+
+TEST_CORE_AUTH_CONTEXT = AuthorizedDataContext(
+    workspace_id="ws_test",
+    user_id="usr_test",
+    allowed_tables=("customers", "products", "orders", "order_items"),
+    core_tables_enabled=True,
+)
 from app.ai.prompts import SYSTEM_PROMPT_V1, format_schema_for_prompt
 from app.ai.provider import BaseLLMProvider, MockLLMProvider, GeminiProvider, ModelResponse, ToolCallRequest, get_llm_provider
 from app.ai.orchestrator import run_investigation_loop, _build_claims_and_evidence, _clean_text_tags, _format_prior_turns_context
@@ -19,15 +28,7 @@ def test_system_prompt_rendering(test_db_session):
     """
     Verifies system prompt formatting and schema context injection.
     """
-    from app.schemas.authorization import AuthorizedDataContext
-
-    ctx = AuthorizedDataContext(
-        workspace_id="ws_test",
-        user_id="usr_test",
-        allowed_tables=("customers", "products", "orders", "order_items"),
-        core_tables_enabled=True,
-    )
-    schema = get_database_schema(test_db_session, auth_context=ctx)
+    schema = get_database_schema(test_db_session, auth_context=TEST_CORE_AUTH_CONTEXT)
     formatted_text = format_schema_for_prompt(schema)
 
     assert "Table: customers" in formatted_text
@@ -50,7 +51,8 @@ def test_mock_provider_orchestration_flow(test_db_session):
         question="What is our gross revenue by region?",
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=TEST_CORE_AUTH_CONTEXT
     )
 
     assert res.success is True
@@ -73,6 +75,7 @@ def test_mock_provider_via_ask_endpoint(test_db_session, a1_headers):
     """
     app.dependency_overrides[get_db] = lambda: test_db_session
     app.dependency_overrides[get_llm_provider] = lambda: MockLLMProvider()
+    app.dependency_overrides[get_authorized_data_context] = lambda: TEST_CORE_AUTH_CONTEXT
 
     client = TestClient(app, headers=a1_headers(test_db_session))
     try:
@@ -151,9 +154,10 @@ def test_orchestrator_max_turns_bounding(test_db_session):
         max_turns=2
     )
 
-    assert res.success is True
+    assert res.success is False
     assert len(res.tool_calls) == 2
     assert res.metadata.get("boundary_reached") is True
+    assert res.metadata.get("termination_reason") == "LIMIT_REACHED"
     assert "turn boundary" in res.answer.lower()
 
 
@@ -224,7 +228,8 @@ def test_duplicate_sql_query_detection(test_db_session):
         question="Duplicate query test",
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=TEST_CORE_AUTH_CONTEXT
     )
 
     assert res.success is True
@@ -264,7 +269,8 @@ def test_duplicate_sql_query_whitespace_normalization(test_db_session):
         question="Whitespace normalization test",
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=TEST_CORE_AUTH_CONTEXT
     )
 
     assert res.success is True
@@ -303,7 +309,8 @@ def test_distinct_sql_queries_allowed(test_db_session):
         question="Distinct query test",
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=TEST_CORE_AUTH_CONTEXT
     )
 
     assert res.success is True
@@ -448,15 +455,17 @@ def test_repeated_duplicate_query_protection(test_db_session):
         question="Repeated duplicate loop test",
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=TEST_CORE_AUTH_CONTEXT
     )
 
-    assert res.success is True
+    assert res.success is False
     assert len(res.tool_calls) == 3
     assert res.tool_calls[0].result.success is True
     assert res.tool_calls[1].result.error_type == "DUPLICATE_QUERY"
     assert res.tool_calls[2].result.error_type == "DUPLICATE_QUERY"
     assert res.metadata.get("boundary_reached") is True
+    assert res.metadata.get("termination_reason") == "LIMIT_REACHED"
     assert len(res.evidence) >= 1
 
 
@@ -474,16 +483,16 @@ def test_ai3_single_valid_evidence_tag(test_db_session):
         ),
         ModelResponse(
             has_tool_call=False,
-            content="North region generated $1.2M in revenue. [ev_fact_1]"
+            content="Customer records were retrieved from the database. [ev_fact_1]"
         )
     ]
     provider = MockLLMProvider(custom_responses=responses)
-    res = run_investigation_loop("Single tag test", test_db_session, provider, max_turns=3)
+    res = run_investigation_loop("Single tag test", test_db_session, provider, max_turns=3, auth_context=TEST_CORE_AUTH_CONTEXT)
 
     assert res.success is True
     assert len(res.claims) == 1
     claim = res.claims[0]
-    assert claim.claim_text == "North region generated $1.2M in revenue."
+    assert claim.claim_text == "Customer records were retrieved from the database."
     assert claim.evidence_ids == ["ev_fact_1"]
     assert claim.is_supported is True
     assert claim.evidence_type == EvidenceType.FACT
@@ -508,7 +517,7 @@ def test_ai3_multiple_valid_evidence_tags(test_db_session):
         )
     ]
     provider = MockLLMProvider(custom_responses=responses)
-    res = run_investigation_loop("Multiple tags test", test_db_session, provider, max_turns=3)
+    res = run_investigation_loop("Multiple tags test", test_db_session, provider, max_turns=3, auth_context=TEST_CORE_AUTH_CONTEXT)
 
     assert res.success is True
     assert len(res.claims) >= 1
@@ -561,11 +570,11 @@ def test_ai3_mixed_valid_and_invalid_evidence_ids(test_db_session):
         ),
         ModelResponse(
             has_tool_call=False,
-            content="North region generated $1.2M in revenue. [ev_fact_1] [ev_fact_999]"
+            content="Customer records were retrieved from the database. [ev_fact_1] [ev_fact_999]"
         )
     ]
     provider = MockLLMProvider(custom_responses=responses)
-    res = run_investigation_loop("Mixed IDs test", test_db_session, provider, max_turns=3)
+    res = run_investigation_loop("Mixed IDs test", test_db_session, provider, max_turns=3, auth_context=TEST_CORE_AUTH_CONTEXT)
 
     assert res.success is True
     assert len(res.claims) == 1
@@ -588,11 +597,11 @@ def test_ai3_claim_with_no_evidence_tag(test_db_session):
         ),
         ModelResponse(
             has_tool_call=False,
-            content="North region generated $1.2M. [ev_fact_1] We should expand operations to new markets."
+            content="Customer records were retrieved. [ev_fact_1] We should expand operations to new markets."
         )
     ]
     provider = MockLLMProvider(custom_responses=responses)
-    res = run_investigation_loop("No tag claim test", test_db_session, provider, max_turns=3)
+    res = run_investigation_loop("No tag claim test", test_db_session, provider, max_turns=3, auth_context=TEST_CORE_AUTH_CONTEXT)
 
     assert res.success is True
     assert len(res.claims) == 2
@@ -646,7 +655,8 @@ def test_ai3_inference_claim_classification(test_db_session):
 
     assert len(claims) == 1
     assert claims[0].evidence_type == EvidenceType.INFERENCE
-    assert claims[0].is_supported is True
+    # J2.1: INFERENCE is reasoned interpretation, not directly verified fact.
+    assert claims[0].is_supported is False
 
 
 def test_ai3_evidence_tags_removed_from_clean_claim_text():

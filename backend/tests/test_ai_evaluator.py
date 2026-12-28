@@ -132,14 +132,28 @@ def test_response_evaluator_decision_agreement():
     assert case_eval.robustness_agreement is True
 
 
+from app.schemas.authorization import AuthorizedDataContext
+
 def test_benchmark_runner_mock_execution(test_db_session):
     """
     Verifies full benchmark dataset execution using MockLLMProvider and in-memory test database.
     """
     runner = BenchmarkRunner()
     provider = MockLLMProvider()
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
 
-    report = runner.run_benchmark(db=test_db_session, provider=provider, max_turns=3, provider_name="mock")
+    report = runner.run_benchmark(
+        db=test_db_session,
+        provider=provider,
+        max_turns=3,
+        provider_name="mock",
+        auth_context=ctx,
+    )
 
     assert isinstance(report, BenchmarkReport)
     assert report.total_cases == 20

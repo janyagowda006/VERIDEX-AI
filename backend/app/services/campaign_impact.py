@@ -466,6 +466,8 @@ def campaign_impact(
         execution_metadata={
             "execution_time_ms": execution_time_ms,
             "min_sample_size_threshold": min_sample_size,
-            "has_sufficient_sample": has_sufficient_sample
+            "has_sufficient_sample": has_sufficient_sample,
+            "is_synthetic_campaign_metadata": True,
+            "metadata_source": "synthetic_demo_registry",
         }
     )

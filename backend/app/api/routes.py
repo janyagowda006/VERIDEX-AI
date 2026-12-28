@@ -15,6 +15,7 @@ from app.services.metrics import calculate_net_revenue
 from app.services.schema_introspection import get_database_schema
 from app.tools.sql_tool import execute_read_only_sql
 from app.schemas.sql_tool import SQLQueryRequest, SQLQueryResult, SchemaContext
+from app.schemas.authorization import AuthorizedDataContext
 from app.schemas.ai import AskRequest, AskResponse
 from app.schemas.auth import LoginRequest, Token, UserRead
 from app.schemas.authorization import AuthorizedDataContext, WorkspaceContext
@@ -260,10 +261,7 @@ def run_sql_query_tool(
             error_message="No analytical tables are authorized in the active workspace.",
         )
 
-    sig = inspect.signature(execute_read_only_sql)
-    if "auth_context" in sig.parameters:
-        return execute_read_only_sql(db, request, auth_context=auth_context)
-    return execute_read_only_sql(db, request)
+    return execute_read_only_sql(db, request, auth_context=auth_context)
 
 
 @router.get("/api/tools/sql-schema", response_model=SchemaContext)
@@ -471,17 +469,14 @@ def ask_business_question(
         inv_id = InvestigationService.generate_investigation_id()
 
     try:
-        orch_sig = inspect.signature(run_investigation_loop)
-        orch_kwargs = {
-            "question": request.question,
-            "db": db,
-            "provider": provider,
-            "max_turns": request.max_turns or 3,
-            "prior_turns": prior_turns,
-        }
-        if "auth_context" in orch_sig.parameters:
-            orch_kwargs["auth_context"] = auth_context
-        response = run_investigation_loop(**orch_kwargs)
+        response = run_investigation_loop(
+            question=request.question,
+            db=db,
+            provider=provider,
+            max_turns=request.max_turns or 3,
+            prior_turns=prior_turns,
+            auth_context=auth_context,
+        )
         end_time = time.perf_counter()
         exec_ms = (end_time - start_time) * 1000.0
 

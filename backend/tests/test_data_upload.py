@@ -6,7 +6,17 @@ from app.main import app
 from app.core.db import get_db, Base, engine
 from app.services.schema_introspection import get_database_schema
 from app.tools.sql_tool import execute_read_only_sql
+from app.schemas.authorization import AuthorizedDataContext
 from app.schemas.sql_tool import SQLQueryRequest
+
+
+def _upload_test_ctx(table_name: str) -> AuthorizedDataContext:
+    return AuthorizedDataContext(
+        workspace_id="ws_upload_test",
+        user_id="usr_upload_test",
+        allowed_tables=(table_name,),
+        core_tables_enabled=False,
+    )
 
 
 @pytest.fixture
@@ -40,9 +50,13 @@ def test_upload_csv_success(client, test_db_session):
     assert len(data["columns"]) == 4
     assert set(data["columns"]) == {"customer_id", "region", "revenue", "profit"}
 
-    # Verify queryability via SQL tool
+    # Verify queryability via SQL tool with explicit test-only C4 context
     req = SQLQueryRequest(sql=f"SELECT * FROM {data['table_name']}")
-    res = execute_read_only_sql(test_db_session, req)
+    res = execute_read_only_sql(
+        test_db_session,
+        req,
+        auth_context=_upload_test_ctx(data["table_name"]),
+    )
     assert res.success is True
     assert res.row_count == 2
     assert len(res.data) == 2
@@ -93,9 +107,13 @@ def test_upload_sql_injection_sanitization(client, test_db_session):
         assert ";" not in col
         assert "--" not in col
 
-    # Verify table can be queried safely without SQL error
+    # Verify table can be queried safely without SQL error using explicit test-only C4 context
     req = SQLQueryRequest(sql=f"SELECT * FROM {table_name}")
-    res = execute_read_only_sql(test_db_session, req)
+    res = execute_read_only_sql(
+        test_db_session,
+        req,
+        auth_context=_upload_test_ctx(table_name),
+    )
     assert res.success is True
     assert res.row_count == 2
 
@@ -133,14 +151,9 @@ def test_schema_introspection_includes_uploaded_table(client, test_db_session):
     assert upload_res.status_code in (200, 201)
     table_name = upload_res.json()["table_name"]
 
-    from app.schemas.authorization import AuthorizedDataContext
-
-    upload_ctx = AuthorizedDataContext(
-        workspace_id="ws_upload_test",
-        user_id="usr_upload_test",
-        allowed_tables=(table_name,),
-        core_tables_enabled=False,
+    schema_context = get_database_schema(
+        test_db_session,
+        auth_context=_upload_test_ctx(table_name),
     )
-    schema_context = get_database_schema(test_db_session, auth_context=upload_ctx)
     table_names = [t.name for t in schema_context.tables]
     assert table_names == [table_name]

@@ -1,5 +1,5 @@
 import math
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 from app.schemas.evidence import EvidenceItem, EvidenceType
 from app.schemas.decision import RobustnessScenario, RobustnessCheck
 
@@ -772,4 +772,414 @@ class RobustnessEngine:
             alternate_scenarios=alt_scenarios_list,
             explanation=explanation,
             supporting_evidence_ids=fact_ids
+        )
+
+    def evaluate_non_circular_robustness(
+        self,
+        baseline_data: List[Dict[str, Any]],
+        evidence_items: Optional[List[EvidenceItem]] = None,
+        *,
+        alternate_data: Optional[List[Dict[str, Any]]] = None,
+        alternate_label: str = "order_status_exclusion",
+        key_col: Optional[str] = None,
+        metric_col: Optional[str] = None,
+        scenario_shift_pct: float = 10.0,
+        threshold_pct: float = DEFAULT_SCENARIO_THRESHOLD_PCT,
+        objective: str = "maximize",
+    ) -> RobustnessCheck:
+        """
+        J4: Non-circular, domain-grounded robustness evaluation.
+
+        Evaluates genuinely independent sensitivity scenarios rather than uniform
+        proportional scaling:
+          1. Alternative dataset comparison (e.g., excluding cancelled/pending orders)
+             when `alternate_data` is supplied.
+          2. Targeted top-contributor shock (non-uniform: perturbs ONLY the leader).
+          3. Leave-one-out / largest-contributor exclusion with concentration risk
+             check (>= 50% share).
+          4. Discount assumption stress (+5pp) when a discount column is present.
+          5. Margin assumption stress (-5pp) when a margin column is present.
+          6. Multi-metric criterion-weight perturbation (equal vs 70/30 vs 30/70)
+             when at least 2 numeric columns exist.
+
+        Never mutates `baseline_data` or `alternate_data`.
+        Returns INSUFFICIENT_EVIDENCE when fewer than 2 valid candidates exist
+        and no `alternate_data` comparison is supplied.
+        """
+        check_id = self.generate_id("rob_nc")
+        ev_list = evidence_items or []
+        fact_ids = [ev.evidence_id for ev in ev_list if ev.evidence_type == EvidenceType.FACT]
+
+        eff_shift = float(scenario_shift_pct) if _is_valid_finite_number(scenario_shift_pct) and float(scenario_shift_pct) > 0.0 else 10.0
+        eff_threshold = float(threshold_pct) if _is_valid_threshold(threshold_pct) else DEFAULT_SCENARIO_THRESHOLD_PCT
+        ascending = str(objective).strip().lower() in {"minimize", "min", "lowest", "least"}
+
+        if not isinstance(baseline_data, list) or len(baseline_data) == 0 or not isinstance(baseline_data[0], dict):
+            return RobustnessCheck(
+                check_id=check_id,
+                status=ROBUSTNESS_STATUS_INSUFFICIENT_EVIDENCE,
+                baseline_scenario=RobustnessScenario(
+                    scenario_name="baseline_empty",
+                    assumptions={"row_count": 0},
+                    result_summary={"error": "No baseline records available."},
+                    is_recommendation_changed=False,
+                ),
+                alternate_scenarios=[],
+                explanation="Insufficient data: baseline dataset is empty.",
+                supporting_evidence_ids=fact_ids,
+            )
+
+        rows = [dict(r) for r in baseline_data if isinstance(r, dict)]
+        first_row = rows[0]
+
+        eff_key = key_col or next(
+            (c for c in ["candidate_id", "candidate", "name", "id", "region", "category", "product_name", "customer_name", "segment"] if c in first_row),
+            next((c for c, v in first_row.items() if not _is_valid_finite_number(v)), list(first_row.keys())[0]),
+        )
+
+        numeric_cols = [
+            c for c in first_row.keys()
+            if c != eff_key and any(_is_valid_finite_number(r.get(c)) for r in rows)
+        ]
+
+        if not numeric_cols:
+            return RobustnessCheck(
+                check_id=check_id,
+                status=ROBUSTNESS_STATUS_INSUFFICIENT_EVIDENCE,
+                baseline_scenario=RobustnessScenario(
+                    scenario_name="baseline_non_numeric",
+                    assumptions={"row_count": len(rows), "key_col": eff_key},
+                    result_summary={"error": "No finite numeric metric column found."},
+                    is_recommendation_changed=False,
+                ),
+                alternate_scenarios=[],
+                explanation="Insufficient data: no valid numeric metrics available for non-circular robustness analysis.",
+                supporting_evidence_ids=fact_ids,
+            )
+
+        eff_metric = metric_col if (metric_col and metric_col in numeric_cols) else numeric_cols[0]
+
+        valid_entries: List[Dict[str, Any]] = []
+        for idx, row in enumerate(rows):
+            val = _safe_float(row.get(eff_metric))
+            if val is None:
+                continue
+            cand_id = str(row.get(eff_key, f"candidate_{idx + 1}"))
+            valid_entries.append({"id": cand_id, "value": val, "row": row})
+
+        has_alt_data = isinstance(alternate_data, list) and len(alternate_data) > 0 and isinstance(alternate_data[0], dict)
+        if len(valid_entries) < 2 and not has_alt_data:
+            return RobustnessCheck(
+                check_id=check_id,
+                status=ROBUSTNESS_STATUS_INSUFFICIENT_EVIDENCE,
+                baseline_scenario=RobustnessScenario(
+                    scenario_name="baseline_single_candidate",
+                    assumptions={"row_count": len(valid_entries), "metric_col": eff_metric, "key_col": eff_key},
+                    result_summary={
+                        "top_candidate": valid_entries[0]["id"] if valid_entries else None,
+                        "top_value": valid_entries[0]["value"] if valid_entries else None,
+                    },
+                    is_recommendation_changed=False,
+                ),
+                alternate_scenarios=[],
+                explanation=(
+                    "Insufficient evidence: fewer than 2 valid candidates and no alternative dataset "
+                    "were provided to perform meaningful non-circular robustness testing."
+                ),
+                supporting_evidence_ids=fact_ids,
+            )
+
+        def _rank_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            return sorted(
+                entries,
+                key=lambda e: (e["value"] if ascending else -e["value"], e["id"]),
+            )
+
+        baseline_ranked = _rank_entries(valid_entries)
+        baseline_leader = baseline_ranked[0]
+        baseline_leader_id = baseline_leader["id"]
+        baseline_leader_val = baseline_leader["value"]
+        baseline_total = sum(e["value"] for e in baseline_ranked)
+        baseline_has_tie = (
+            len(baseline_ranked) >= 2
+            and math.isclose(baseline_ranked[0]["value"], baseline_ranked[1]["value"], rel_tol=1e-9, abs_tol=1e-9)
+        )
+
+        baseline_scenario = RobustnessScenario(
+            scenario_name="baseline_observed_data",
+            assumptions={
+                "key_col": eff_key,
+                "metric_col": eff_metric,
+                "objective": "minimize" if ascending else "maximize",
+                "candidate_count": len(baseline_ranked),
+                "scenario_shift_pct": eff_shift,
+                "threshold_pct": eff_threshold,
+            },
+            result_summary={
+                "top_candidate": baseline_leader_id,
+                "top_value": round(baseline_leader_val, 4),
+                "total_metric": round(baseline_total, 4),
+                "ranking": [e["id"] for e in baseline_ranked],
+                "has_exact_tie_for_first": baseline_has_tie,
+            },
+            is_recommendation_changed=False,
+        )
+
+        scenarios: List[RobustnessScenario] = []
+        changed_reasons: List[str] = []
+
+        if baseline_has_tie:
+            changed_reasons.append(
+                f"exact tie at top rank between '{baseline_ranked[0]['id']}' and '{baseline_ranked[1]['id']}'"
+            )
+
+        # Scenario 1: Alternative dataset comparison (e.g., order-status inclusion/exclusion)
+        if has_alt_data:
+            alt_rows = [dict(r) for r in alternate_data if isinstance(r, dict)]
+            alt_entries: List[Dict[str, Any]] = []
+            for idx, row in enumerate(alt_rows):
+                val = _safe_float(row.get(eff_metric))
+                if val is None:
+                    continue
+                cand_id = str(row.get(eff_key, f"candidate_{idx + 1}"))
+                alt_entries.append({"id": cand_id, "value": val, "row": row})
+            if alt_entries:
+                alt_ranked = _rank_entries(alt_entries)
+                alt_leader = alt_ranked[0]
+                alt_total = sum(e["value"] for e in alt_ranked)
+                leader_changed = alt_leader["id"] != baseline_leader_id
+                total_shift_pct = (
+                    round(((alt_total - baseline_total) / abs(baseline_total)) * 100.0, 2)
+                    if baseline_total != 0.0 else 0.0
+                )
+                material = leader_changed or abs(total_shift_pct) >= eff_threshold
+                if leader_changed:
+                    changed_reasons.append(
+                        f"{alternate_label} changed top candidate from '{baseline_leader_id}' to '{alt_leader['id']}'"
+                    )
+                elif material:
+                    changed_reasons.append(
+                        f"{alternate_label} shifted total {eff_metric} by {total_shift_pct:+.2f}%"
+                    )
+                scenarios.append(
+                    RobustnessScenario(
+                        scenario_name=alternate_label,
+                        assumptions={"comparison": alternate_label, "alternate_row_count": len(alt_entries)},
+                        result_summary={
+                            "top_candidate": alt_leader["id"],
+                            "top_value": round(alt_leader["value"], 4),
+                            "total_metric": round(alt_total, 4),
+                            "total_shift_percent": total_shift_pct,
+                            "ranking": [e["id"] for e in alt_ranked],
+                            "ranking_reversed": leader_changed,
+                        },
+                        is_recommendation_changed=material,
+                    )
+                )
+
+        # Scenarios 2-6 require >= 2 candidates
+        if len(baseline_ranked) >= 2:
+            # Scenario 2: Targeted top-contributor shock (non-uniform!)
+            shock_factor = (1.0 + eff_shift / 100.0) if ascending else (1.0 - eff_shift / 100.0)
+            shocked_entries = [
+                {
+                    "id": e["id"],
+                    "value": e["value"] * shock_factor if e["id"] == baseline_leader_id else e["value"],
+                    "row": e["row"],
+                }
+                for e in baseline_ranked
+            ]
+            shocked_ranked = _rank_entries(shocked_entries)
+            shocked_leader = shocked_ranked[0]
+            shock_reversed = shocked_leader["id"] != baseline_leader_id
+            if shock_reversed:
+                changed_reasons.append(
+                    f"targeted {eff_shift:.1f}% shock to '{baseline_leader_id}' reversed ranking to '{shocked_leader['id']}'"
+                )
+            scenarios.append(
+                RobustnessScenario(
+                    scenario_name=f"targeted_leader_shock_{eff_shift:g}pct",
+                    assumptions={
+                        "target_candidate": baseline_leader_id,
+                        "shock_direction": "increase" if ascending else "decrease",
+                        "shock_pct": eff_shift,
+                        "non_target_candidates_unchanged": True,
+                    },
+                    result_summary={
+                        "baseline_top": baseline_leader_id,
+                        "scenario_top": shocked_leader["id"],
+                        "ranking": [e["id"] for e in shocked_ranked],
+                        "shocked_leader_value": round(baseline_leader_val * shock_factor, 4),
+                        "ranking_reversed": shock_reversed,
+                    },
+                    is_recommendation_changed=shock_reversed,
+                )
+            )
+
+            # Scenario 3: Leave-one-out / largest-contributor exclusion (by position to handle duplicate keys)
+            remaining = baseline_ranked[1:]
+            remaining_total = sum(e["value"] for e in remaining)
+            sum_abs = sum(abs(e["value"]) for e in baseline_ranked)
+            leader_share_pct = round((abs(baseline_leader_val) / sum_abs) * 100.0, 2) if sum_abs > 0.0 else 0.0
+            concentration_risk = leader_share_pct >= 50.0
+            if concentration_risk:
+                changed_reasons.append(
+                    f"concentration risk: '{baseline_leader_id}' represents {leader_share_pct:.2f}% of total {eff_metric}"
+                )
+            scenarios.append(
+                RobustnessScenario(
+                    scenario_name="exclude_largest_contributor",
+                    assumptions={"excluded_candidate": baseline_leader_id, "concentration_threshold_pct": 50.0},
+                    result_summary={
+                        "excluded_value": round(baseline_leader_val, 4),
+                        "remaining_total": round(remaining_total, 4),
+                        "remaining_top": remaining[0]["id"],
+                        "leader_share_percent": leader_share_pct,
+                        "concentration_risk": concentration_risk,
+                    },
+                    is_recommendation_changed=concentration_risk,
+                )
+            )
+
+            # Scenario 4: Discount assumption stress (+5pp) if discount column exists
+            discount_col = next((c for c in numeric_cols if "discount" in c.lower()), None)
+            if discount_col:
+                disc_vals = [_safe_float(e["row"].get(discount_col)) for e in baseline_ranked]
+                valid_disc = [d for d in disc_vals if d is not None and d >= 0.0]
+                if valid_disc:
+                    is_pct_scale = max(valid_disc) > 1.0
+                    adj_entries: List[Dict[str, Any]] = []
+                    for e in baseline_ranked:
+                        d_raw = _safe_float(e["row"].get(discount_col)) or 0.0
+                        d_frac = min(max(d_raw / 100.0 if is_pct_scale else d_raw, 0.0), 0.98)
+                        d_stressed = min(d_frac + 0.05, 0.99)
+                        factor = (1.0 - d_stressed) / (1.0 - d_frac)
+                        adj_entries.append({"id": e["id"], "value": e["value"] * factor, "row": e["row"]})
+                    adj_ranked = _rank_entries(adj_entries)
+                    adj_total = sum(e["value"] for e in adj_ranked)
+                    adj_shift = (
+                        round(((adj_total - baseline_total) / abs(baseline_total)) * 100.0, 2)
+                        if baseline_total != 0.0 else 0.0
+                    )
+                    adj_reversed = adj_ranked[0]["id"] != baseline_leader_id
+                    disc_changed = adj_reversed or abs(adj_shift) >= eff_threshold
+                    if disc_changed:
+                        changed_reasons.append(
+                            f"+5pp discount stress shifted total {eff_metric} by {adj_shift:+.2f}%"
+                            + (f" and changed leader to '{adj_ranked[0]['id']}'" if adj_reversed else "")
+                        )
+                    scenarios.append(
+                        RobustnessScenario(
+                            scenario_name="discount_stress_plus_5pp",
+                            assumptions={"discount_column": discount_col, "stress_delta_pp": 5.0, "scale": "percent" if is_pct_scale else "fraction"},
+                            result_summary={
+                                "scenario_top": adj_ranked[0]["id"],
+                                "total_shift_percent": adj_shift,
+                                "ranking_reversed": adj_reversed,
+                                "ranking": [e["id"] for e in adj_ranked],
+                            },
+                            is_recommendation_changed=disc_changed,
+                        )
+                    )
+
+            # Scenario 5: Margin assumption stress (-5pp) if margin column exists
+            margin_col = next((c for c in numeric_cols if "margin" in c.lower()), None)
+            if margin_col and margin_col != eff_metric:
+                valid_margins = [_safe_float(e["row"].get(margin_col)) for e in baseline_ranked]
+                if all(m is not None for m in valid_margins):
+                    is_pct_scale = max(float(m) for m in valid_margins if m is not None) > 1.0
+                    m_entries: List[Dict[str, Any]] = []
+                    for e in baseline_ranked:
+                        m_raw = _safe_float(e["row"].get(margin_col)) or 0.0
+                        m_frac = m_raw / 100.0 if is_pct_scale else m_raw
+                        m_stressed = max(m_frac - 0.05, 0.0)
+                        m_entries.append({"id": e["id"], "value": e["value"] * m_stressed, "row": e["row"]})
+                    m_ranked = _rank_entries(m_entries)
+                    m_reversed = m_ranked[0]["id"] != baseline_leader_id
+                    if m_reversed:
+                        changed_reasons.append(
+                            f"-5pp margin stress changed margin-weighted leader to '{m_ranked[0]['id']}'"
+                        )
+                    scenarios.append(
+                        RobustnessScenario(
+                            scenario_name="margin_stress_minus_5pp",
+                            assumptions={"margin_column": margin_col, "stress_delta_pp": -5.0},
+                            result_summary={
+                                "scenario_top": m_ranked[0]["id"],
+                                "ranking_reversed": m_reversed,
+                                "ranking": [e["id"] for e in m_ranked],
+                            },
+                            is_recommendation_changed=m_reversed,
+                        )
+                    )
+
+            # Scenario 6: Criterion-weight perturbation when >= 2 numeric columns exist
+            alt_metric_cols = [c for c in numeric_cols if c != eff_metric and c not in {discount_col}]
+            if alt_metric_cols:
+                m2 = alt_metric_cols[0]
+                m1_vals = [_safe_float(e["row"].get(eff_metric)) for e in baseline_ranked]
+                m2_vals = [_safe_float(e["row"].get(m2)) for e in baseline_ranked]
+                if all(v is not None for v in m1_vals) and all(v is not None for v in m2_vals):
+                    f1 = [float(v) for v in m1_vals if v is not None]
+                    f2 = [float(v) for v in m2_vals if v is not None]
+                    min1, max1 = min(f1), max(f1)
+                    min2, max2 = min(f2), max(f2)
+
+                    def _norm(val: float, lo: float, hi: float) -> float:
+                        if hi == lo:
+                            return 1.0
+                        return (hi - val) / (hi - lo) if ascending else (val - lo) / (hi - lo)
+
+                    def _composite_leader(w1: float, w2: float) -> Tuple[str, List[str]]:
+                        scored = []
+                        for e, v1, v2 in zip(baseline_ranked, f1, f2):
+                            sc = w1 * _norm(v1, min1, max1) + w2 * _norm(v2, min2, max2)
+                            scored.append((sc, e["id"]))
+                        scored.sort(key=lambda t: (-t[0], t[1]))
+                        return scored[0][1], [t[1] for t in scored]
+
+                    eq_top, eq_rank = _composite_leader(0.5, 0.5)
+                    w70_top, _ = _composite_leader(0.7, 0.3)
+                    w30_top, w30_rank = _composite_leader(0.3, 0.7)
+                    weight_reversed = len({eq_top, w70_top, w30_top}) > 1
+                    if weight_reversed:
+                        changed_reasons.append(
+                            f"criterion-weight perturbation between '{eff_metric}' and '{m2}' reversed top candidate ({eq_top} / {w70_top} / {w30_top})"
+                        )
+                    scenarios.append(
+                        RobustnessScenario(
+                            scenario_name="criterion_weight_perturbation",
+                            assumptions={"metrics": [eff_metric, m2], "weight_sets": [[0.5, 0.5], [0.7, 0.3], [0.3, 0.7]]},
+                            result_summary={
+                                "equal_weight_top": eq_top,
+                                "primary_heavy_top": w70_top,
+                                "secondary_heavy_top": w30_top,
+                                "equal_weight_ranking": eq_rank,
+                                "secondary_heavy_ranking": w30_rank,
+                                "ranking_reversed": weight_reversed,
+                            },
+                            is_recommendation_changed=weight_reversed,
+                        )
+                    )
+
+        is_sensitive = baseline_has_tie or any(s.is_recommendation_changed for s in scenarios)
+        status = ROBUSTNESS_STATUS_SENSITIVE if is_sensitive else ROBUSTNESS_STATUS_STABLE
+        if is_sensitive:
+            explanation = (
+                f"Non-circular robustness evaluation ({len(scenarios)} scenario(s)): SENSITIVE. "
+                f"Triggers: {'; '.join(changed_reasons)}."
+            )
+        else:
+            explanation = (
+                f"Non-circular robustness evaluation ({len(scenarios)} scenario(s)): STABLE. "
+                f"Top candidate '{baseline_leader_id}' held across all tested independent scenarios."
+            )
+
+        return RobustnessCheck(
+            check_id=check_id,
+            status=status,
+            baseline_scenario=baseline_scenario,
+            alternate_scenarios=scenarios,
+            explanation=explanation,
+            supporting_evidence_ids=fact_ids,
         )

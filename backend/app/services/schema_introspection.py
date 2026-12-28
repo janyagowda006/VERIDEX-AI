@@ -35,12 +35,19 @@ def _is_internal_table(table_name: str) -> bool:
 def _validate_schema_auth_context(
     auth_context: Optional[AuthorizedDataContext],
 ) -> Optional[frozenset[str]]:
+    """
+    Validates C4 AuthorizedDataContext fail-closed.
+    Returns exact authorized lowercase table names, or None if access is denied.
+    """
     if auth_context is None or not isinstance(auth_context, AuthorizedDataContext):
         return None
-    if not auth_context.allowed_tables or not isinstance(auth_context.core_tables_enabled, bool):
+    if not auth_context.allowed_tables:
+        return None
+    if not isinstance(auth_context.core_tables_enabled, bool):
         return None
 
     try:
+        # Defense-in-depth against model_construct()/model_copy(update=...) bypasses.
         validated = AuthorizedDataContext.model_validate(auth_context.model_dump())
     except Exception:
         return None
@@ -62,7 +69,11 @@ def get_database_schema(
     """
     Deterministically introspects ONLY authorized database tables, columns,
     primary keys, and foreign keys within the server-resolved C4 context.
-    Fails closed on missing/empty C4 context or inspection errors.
+
+    Fails closed (returns empty SchemaContext) when:
+    - auth_context is missing, empty, or invalid
+    - schema inspection raises an exception
+    Never exposes internal/system tables or unauthorized FK targets.
     """
     allowed_tables = _validate_schema_auth_context(auth_context)
     if not allowed_tables:
@@ -75,6 +86,7 @@ def get_database_schema(
     except Exception:
         return SchemaContext(tables=[])
 
+    # Intersect physical tables with exact C4 allowlist and exclude internal/system tables.
     target_tables = [
         t for t in all_table_names
         if t in allowed_tables and not _is_internal_table(t)
@@ -108,6 +120,7 @@ def get_database_schema(
         fk_schemas: list[ForeignKeySchema] = []
         for fk in fk_constraints:
             referred_table = fk.get("referred_table", "")
+            # Do not leak unauthorized or internal table names via foreign-key metadata.
             if referred_table not in allowed_tables or _is_internal_table(referred_table):
                 continue
             fk_schemas.append(

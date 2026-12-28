@@ -24,10 +24,12 @@ VALID_PROD_SECRET = "production_secure_entropy_key_9876543210_abcdef"
 ALTERNATE_SECRET = "different_valid_production_secret_999999999_xyz"
 
 
-def test_production_startup_rejects_missing_jwt_secret():
+def test_production_startup_rejects_missing_jwt_secret(monkeypatch):
     """
     Test that application startup in production mode fails fast if JWT_SECRET is missing.
     """
+    monkeypatch.delenv("JWT_SECRET", raising=False)
+    monkeypatch.setattr(settings, "JWT_SECRET", None)
     # 1. Validation function fails fast
     with pytest.raises(RuntimeError) as exc_info:
         validate_jwt_secret_configuration(environment="production", secret=None)
@@ -100,10 +102,12 @@ def test_production_token_generation_and_verification_with_valid_secret():
     assert payload["role"] == "ANALYST"
 
 
-def test_development_mode_permits_fallback_secret():
+def test_development_mode_permits_fallback_secret(monkeypatch):
     """
     Test that development mode allows application operation with development fallback secret.
     """
+    monkeypatch.delenv("JWT_SECRET", raising=False)
+    monkeypatch.setattr(settings, "JWT_SECRET", None)
     # In development mode, missing secret does not raise
     validate_jwt_secret_configuration(environment="development", secret=None)
 
@@ -112,10 +116,12 @@ def test_development_mode_permits_fallback_secret():
     assert secret == KNOWN_INSECURE_JWT_SECRET.encode("utf-8")
 
 
-def test_production_get_signing_secret_safeguards():
+def test_production_get_signing_secret_safeguards(monkeypatch):
     """
     Test that get_signing_secret rejects missing and insecure secrets in production.
     """
+    monkeypatch.delenv("JWT_SECRET", raising=False)
+    monkeypatch.setattr(settings, "JWT_SECRET", None)
     with pytest.raises(RuntimeError) as exc_missing:
         get_signing_secret(environment="production", explicit_secret=None)
     assert "JWT_SECRET environment variable is missing" in str(exc_missing.value)

@@ -5,6 +5,7 @@ import logging
 from typing import List, Dict, Any, Optional
 from sqlalchemy.orm import Session
 from app.schemas.ai import AskResponse, ToolCallRecord
+from app.schemas.authorization import AuthorizedDataContext
 from app.schemas.evidence import EvidenceItem, ClaimEvidence, EvidenceType
 from app.schemas.decision import DecisionAnalysis, RobustnessCheck
 from app.schemas.sql_tool import SQLQueryRequest, SQLQueryResult
@@ -15,7 +16,7 @@ from app.services.decision_engine import DecisionEngine
 from app.services.robustness import RobustnessEngine
 from app.tools.sql_tool import execute_read_only_sql
 from app.tools.registry import ToolRegistry, ToolExecutionResult
-from app.services.claim_checker import verify_answer
+from app.services.claim_checker import verify_answer, prepare_regeneration_prompt
 from app.schemas.decomposition import DecompositionResponse
 from app.schemas.campaign_impact import CampaignImpactResponse
 from app.ai.prompts import (
@@ -88,10 +89,10 @@ def _evaluate_orchestrated_robustness(
     scenario_shift_pct: float = DEFAULT_SCENARIO_SHIFT_PCT
 ) -> RobustnessCheck:
     """
-    Evaluates robustness deterministically across automated multi-scenario stress tests (+/- scenario_shift_pct)
-    when query data contains valid numeric candidate metrics.
-    Falls back to baseline single-scenario assessment if query data is non-numeric or empty.
-    Never mutates original query_data.
+    J4: Evaluates non-circular, domain-grounded robustness scenarios
+    (targeted top-contributor shock, leave-one-out concentration, discount/margin
+    stress when columns exist, and multi-metric weight perturbation).
+    Never uses meaningless uniform scaling. Never mutates original query_data.
     """
     shift_val = float(scenario_shift_pct) if _is_valid_finite_number(scenario_shift_pct) and float(scenario_shift_pct) > 0.0 else DEFAULT_SCENARIO_SHIFT_PCT
 
@@ -101,65 +102,11 @@ def _evaluate_orchestrated_robustness(
             query_data=query_data
         )
 
-    first_row = query_data[0]
-
-    # Identify primary candidate key column
-    key_col = next(
-        (c for c in ["candidate_id", "candidate", "name", "id", "region", "product_name", "customer_name", "category"] if c in first_row),
-        list(first_row.keys())[0]
-    )
-
-    # Identify primary numeric metric column
-    non_key_cols = [c for c in first_row.keys() if c != key_col]
-    metric_col: Optional[str] = None
-    for c in non_key_cols:
-        if any(_is_valid_finite_number(r.get(c)) for r in query_data if isinstance(r, dict)):
-            metric_col = c
-            break
-
-    if not metric_col:
-        return robustness_engine.run_robustness_assessment(
-            evidence_items=evidence_items,
-            query_data=query_data
-        )
-
-    # Build deterministic scenario datasets without mutating baseline query_data
-    minus_rows: List[Dict[str, Any]] = []
-    plus_rows: List[Dict[str, Any]] = []
-
-    for row in query_data:
-        r_minus = dict(row)
-        r_plus = dict(row)
-        if metric_col in row and _is_valid_finite_number(row[metric_col]):
-            val = float(row[metric_col])
-            r_minus[metric_col] = round(val * (1.0 - shift_val / 100.0), 4)
-            r_plus[metric_col] = round(val * (1.0 + shift_val / 100.0), 4)
-        minus_rows.append(r_minus)
-        plus_rows.append(r_plus)
-
-    shift_int = int(shift_val) if shift_val.is_integer() else shift_val
-
-    scenarios = [
-        {
-            "scenario_name": f"{metric_col}_minus_{shift_int}_percent",
-            "assumptions": {"metric": metric_col, "shift_pct": -shift_val},
-            "data": minus_rows
-        },
-        {
-            "scenario_name": f"{metric_col}_plus_{shift_int}_percent",
-            "assumptions": {"metric": metric_col, "shift_pct": shift_val},
-            "data": plus_rows
-        }
-    ]
-
-    return robustness_engine.evaluate_multi_scenario_robustness(
+    return robustness_engine.evaluate_non_circular_robustness(
         baseline_data=query_data,
-        scenarios=scenarios,
         evidence_items=evidence_items,
-        key_col=key_col,
-        metric_col=metric_col,
+        scenario_shift_pct=shift_val,
         threshold_pct=5.0,
-        scenario_description=f"Automated multi-scenario metric shift evaluation (+/-{shift_val}%)"
     )
 
 
@@ -206,8 +153,13 @@ def _build_claims_and_evidence(
             # Determine claim evidence type based on referenced evidence items
             if valid_ids:
                 ref_types = {valid_evidence_map[tid].evidence_type for tid in valid_ids}
-                if EvidenceType.INFERENCE in ref_types:
+                if EvidenceType.INFERENCE in ref_types and not (ref_types - {EvidenceType.INFERENCE}):
                     claim_type = EvidenceType.INFERENCE
+                    # INFERENCE is reasoned interpretation, not directly verified fact.
+                    is_supported = False
+                elif EvidenceType.INFERENCE in ref_types:
+                    claim_type = EvidenceType.INFERENCE
+                    is_supported = False
                 elif EvidenceType.DERIVED_FACT in ref_types:
                     claim_type = EvidenceType.DERIVED_FACT
                 else:
@@ -230,9 +182,16 @@ def _build_claims_and_evidence(
             ))
 
     else:
-        # Fallback for answers without explicit tags (legacy/mock text)
-        fact_ids = [ev.evidence_id for ev in final_evidence if ev.evidence_type == EvidenceType.FACT]
-        derived_ids = [ev.evidence_id for ev in final_evidence if ev.evidence_type == EvidenceType.DERIVED_FACT]
+        # Fallback for answers without explicit tags (legacy/mock text).
+        # Never fabricate synthetic ev_inf_* EvidenceItem records.
+        fact_ids = [
+            ev.evidence_id for ev in final_evidence
+            if ev.evidence_type == EvidenceType.FACT and ev.source is not None
+        ]
+        derived_ids = [
+            ev.evidence_id for ev in final_evidence
+            if ev.evidence_type == EvidenceType.DERIVED_FACT and ev.calculation is not None
+        ]
 
         if fact_ids:
             claim_idx += 1
@@ -257,26 +216,137 @@ def _build_claims_and_evidence(
         inference_keywords = ["may indicate", "suggests", "likely", "associated with", "inference", "trend", "potential"]
         if any(kw in answer.lower() for kw in inference_keywords):
             claim_idx += 1
-            inf_id = f"ev_inf_{claim_idx}"
-            inf_item = EvidenceItem(
-                evidence_id=inf_id,
-                evidence_type=EvidenceType.INFERENCE,
-                description="Qualitative interpretation derived from database evidence.",
-                source=None,
-                calculation=None,
-                limitations=["Qualitative interpretation generated by AI engine; requires business domain validation."]
-            )
-            final_evidence.append(inf_item)
-
             claims.append(ClaimEvidence(
                 claim_id=f"claim_{claim_idx}",
-                claim_text=f"Qualitative analysis of observed findings: {answer[:120]}...",
-                evidence_ids=[inf_id],
+                claim_text=f"Qualitative interpretation (not directly verified fact): {answer[:120]}...",
+                evidence_ids=[],
                 evidence_type=EvidenceType.INFERENCE,
-                is_supported=True
+                is_supported=False
             ))
 
     return claims, final_evidence
+
+
+def _build_verification_summary(
+    verify_res: Any,
+    *,
+    regeneration_attempted: bool = False,
+    regeneration_status: Optional[str] = None,
+    error_occurred: bool = False,
+) -> Dict[str, Any]:
+    """Builds the structured Contract C9 verification_summary payload."""
+    if error_occurred or verify_res is None:
+        return {
+            "status": "ERROR",
+            "total_claims": 0,
+            "verified_count": 0,
+            "unverified_count": 0,
+            "regeneration_attempted": regeneration_attempted,
+            "regeneration_status": regeneration_status,
+            "summary": "Verification FAILED: internal verification error; claims marked unsupported.",
+            "unverified_claims": [],
+            "disclaimer": "Deterministic numerical verification could not complete; claims marked unsupported.",
+        }
+
+    return {
+        "status": verify_res.status,
+        "total_claims": verify_res.total_claims,
+        "verified_count": verify_res.verified_count,
+        "unverified_count": verify_res.unverified_count,
+        "regeneration_attempted": regeneration_attempted,
+        "regeneration_status": regeneration_status,
+        "summary": verify_res.summary,
+        "unverified_claims": [
+            {
+                "claim_text": vc.claim_text,
+                "sentence": vc.sentence,
+                "unit": vc.unit,
+                "reason": vc.reason,
+            }
+            for vc in verify_res.unverified
+        ],
+        "disclaimer": verify_res.disclaimer,
+    }
+
+
+def _apply_claim_verification(
+    raw_text: str,
+    claims: List[ClaimEvidence],
+    final_evidence: List[EvidenceItem],
+    tolerance: float = 0.05,
+) -> tuple[Any, bool]:
+    """
+    Runs deterministic numerical verification and enforces fail-closed claim support:
+    - Any claim matching an unverified numerical assertion is forced is_supported=False
+      even if it cites valid evidence IDs.
+    - INFERENCE-only claims cannot be promoted to is_supported=True.
+    - Any verification exception forces all claims is_supported=False and returns error_occurred=True.
+    """
+    evidence_by_id = {ev.evidence_id: ev for ev in final_evidence}
+
+    def _norm(val: str) -> str:
+        return _clean_text_tags(val or "").strip().lower()
+
+    try:
+        verify_res = verify_answer(llm_text=raw_text, evidence_list=final_evidence, tolerance=tolerance)
+    except Exception as v_err:
+        logger.warning("Claim verification failed closed (%s).", type(v_err).__name__)
+        for cl in claims:
+            cl.is_supported = False
+        return None, True
+
+    if verify_res and verify_res.total_claims > 0:
+        unverified_pairs = [(_norm(vc.sentence), _norm(vc.claim_text)) for vc in verify_res.unverified]
+        verified_items = [(_norm(vc.sentence), vc) for vc in verify_res.verified]
+
+        for cl in claims:
+            cl_norm = _norm(cl.claim_text)
+            if not cl_norm:
+                cl.is_supported = False
+                continue
+
+            # Check unverified FIRST so valid citation tags cannot mask wrong numbers.
+            has_unverified = any(
+                (u_sent and (u_sent == cl_norm or u_sent in cl_norm or cl_norm in u_sent))
+                or (u_span and u_span in cl_norm)
+                for u_sent, u_span in unverified_pairs
+            )
+            if has_unverified:
+                cl.is_supported = False
+                continue
+
+            if cl.evidence_type == EvidenceType.INFERENCE:
+                cl.is_supported = False
+                continue
+
+            matched_any_verified = False
+            for v_sent, vc in verified_items:
+                if v_sent and (v_sent == cl_norm or v_sent in cl_norm or cl_norm in v_sent):
+                    valid_non_inf = [
+                        mid for mid in vc.matching_evidence_ids
+                        if mid in evidence_by_id and evidence_by_id[mid].evidence_type != EvidenceType.INFERENCE
+                    ]
+                    if valid_non_inf:
+                        matched_any_verified = True
+                        for m_id in valid_non_inf:
+                            if m_id not in cl.evidence_ids:
+                                cl.evidence_ids.append(m_id)
+            if matched_any_verified:
+                cl.is_supported = True
+            elif not cl.evidence_ids:
+                cl.is_supported = False
+
+    # Enforce invariant: claims without valid non-INFERENCE evidence cannot be supported.
+    for cl in claims:
+        if cl.evidence_type == EvidenceType.INFERENCE:
+            cl.is_supported = False
+        elif not any(
+            eid in evidence_by_id and evidence_by_id[eid].evidence_type != EvidenceType.INFERENCE
+            for eid in cl.evidence_ids
+        ):
+            cl.is_supported = False
+
+    return verify_res, False
 
 
 def _format_prior_turns_context(prior_turns: List[Any]) -> str:
@@ -322,7 +392,8 @@ def run_investigation_loop(
     db: Session,
     provider: BaseLLMProvider,
     max_turns: int = 3,
-    prior_turns: Optional[List[Any]] = None
+    prior_turns: Optional[List[Any]] = None,
+    auth_context: Optional[AuthorizedDataContext] = None
 ) -> AskResponse:
     """
     Custom bounded decision intelligence orchestration loop with Evidence Assembly, Decision Engine, and Robustness Testing.
@@ -342,7 +413,7 @@ def run_investigation_loop(
         )
 
     bounded_turns = min(max(max_turns, 1), 5)
-    schema_context = get_database_schema(db)
+    schema_context = get_database_schema(db, auth_context=auth_context)
     schema_text = format_schema_for_prompt(schema_context)
 
     # Initialize Typed Tool Registry
@@ -411,21 +482,24 @@ def run_investigation_loop(
                             tool_name=tool_name,
                             db=db,
                             arguments=raw_args,
-                            context_evidence=evidence_items
+                            context_evidence=evidence_items,
+                            auth_context=auth_context
                         )
                 else:
                     exec_res = registry.execute_tool(
                         tool_name=tool_name,
                         db=db,
                         arguments=raw_args,
-                        context_evidence=evidence_items
+                        context_evidence=evidence_items,
+                        auth_context=auth_context
                     )
             else:
                 exec_res = registry.execute_tool(
                     tool_name=tool_name,
                     db=db,
                     arguments=raw_args,
-                    context_evidence=evidence_items
+                    context_evidence=evidence_items,
+                    auth_context=auth_context
                 )
 
             # Build SQLQueryResult representation for ToolCallRecord
@@ -491,8 +565,24 @@ def run_investigation_loop(
             }, default=str)
 
             display_args = json.dumps(raw_args)
-            messages.append({"role": "model", "content": f"Requested tool '{tool_name}' with arguments: {display_args}"})
-            messages.append({"role": "tool_result", "content": f"Tool Result for turn {turn}: {tool_res_text}"})
+            messages.append({
+                "role": "model",
+                "content": f"Requested tool '{tool_name}' with arguments: {display_args}",
+                "tool_call": {"name": tool_name, "args": raw_args},
+            })
+            messages.append({
+                "role": "tool_result",
+                "content": f"Tool Result for turn {turn}: {tool_res_text}",
+                "tool_name": tool_name,
+                "tool_response": {
+                    "success": exec_res.success,
+                    "tool_name": tool_name,
+                    "output": json.loads(json.dumps(exec_res.output_data, default=str)),
+                    "available_evidence_ids": avail_ids,
+                    "error_type": exec_res.error_type,
+                    "error_message": exec_res.error_message,
+                },
+            })
 
             # Inject reasoning context if query data is available
             if exec_res.success and last_query_data:
@@ -509,29 +599,57 @@ def run_investigation_loop(
                 if reasoning_ctx:
                     messages.append({"role": "user", "content": reasoning_ctx})
 
-        elif response.content:
+        elif response.content is not None and response.content.strip():
             # Model synthesized final answer
-            claims, final_evidence = _build_claims_and_evidence(response.content, evidence_items)
-            clean_answer = _clean_text_tags(response.content) if response.content else ""
+            candidate_text = response.content
+            claims, final_evidence = _build_claims_and_evidence(candidate_text, evidence_items)
+            verify_res, verify_error = _apply_claim_verification(candidate_text, claims, final_evidence, tolerance=0.05)
 
-            # Deterministic Claim Checker Integration
-            try:
-                verify_res = verify_answer(llm_text=response.content, evidence_list=final_evidence, tolerance=0.05)
-                if verify_res and verify_res.total_claims > 0:
-                    verified_sentences = {vc.sentence for vc in verify_res.verified}
-                    unverified_sentences = {vc.sentence for vc in verify_res.unverified}
-                    for cl in claims:
-                        if cl.claim_text in verified_sentences or any(vc.sentence in cl.claim_text for vc in verify_res.verified):
-                            cl.is_supported = True
-                            for vc in verify_res.verified:
-                                if vc.sentence in cl.claim_text or cl.claim_text in vc.sentence:
-                                    for m_id in vc.matching_evidence_ids:
-                                        if m_id not in cl.evidence_ids:
-                                            cl.evidence_ids.append(m_id)
-                        elif cl.claim_text in unverified_sentences and not cl.evidence_ids:
-                            cl.is_supported = False
-            except Exception as v_err:
-                logger.warning("Claim verification integration error: %s", v_err)
+            # J2.3: Bounded single-pass regeneration on failed numerical verification
+            regeneration_attempted = False
+            regeneration_status: Optional[str] = None
+            if not verify_error and verify_res is not None and verify_res.status == "FAIL":
+                regen_instruction = prepare_regeneration_prompt(verify_res)
+                if regen_instruction:
+                    regeneration_attempted = True
+                    avail_ids = [ev.evidence_id for ev in final_evidence]
+                    unverified_list = "; ".join(vc.claim_text for vc in verify_res.unverified)
+                    regen_messages = list(messages) + [
+                        {"role": "model", "content": candidate_text},
+                        {
+                            "role": "user",
+                            "content": (
+                                f"VERIFICATION FEEDBACK: {regen_instruction}. "
+                                f"Unsupported claims: {unverified_list}. "
+                                f"Valid evidence IDs: {avail_ids}. "
+                                "Rewrite the final answer using only supported numbers and exact evidence citations."
+                            ),
+                        },
+                    ]
+                    retry_resp = provider.generate_turn(
+                        messages=regen_messages,
+                        tools=[],
+                        schema_text=schema_text,
+                    )
+                    if retry_resp.error or retry_resp.has_tool_call or not (retry_resp.content and retry_resp.content.strip()):
+                        regeneration_status = "FAILED"
+                    else:
+                        candidate_text = retry_resp.content
+                        claims, final_evidence = _build_claims_and_evidence(candidate_text, evidence_items)
+                        verify_res, verify_error = _apply_claim_verification(
+                            candidate_text, claims, final_evidence, tolerance=0.05
+                        )
+                        regeneration_status = (
+                            "ERROR" if verify_error else (verify_res.status if verify_res else "FAILED")
+                        )
+
+            clean_answer = _clean_text_tags(candidate_text) if candidate_text else ""
+            verification_summary = _build_verification_summary(
+                verify_res,
+                regeneration_attempted=regeneration_attempted,
+                regeneration_status=regeneration_status,
+                error_occurred=verify_error,
+            )
 
             # Deterministic Robustness and Decision Analysis
             robustness_check = _evaluate_orchestrated_robustness(
@@ -560,8 +678,28 @@ def run_investigation_loop(
                     "total_tool_calls": len(tool_call_records),
                     "total_evidence_items": len(final_evidence),
                     "total_claims": len(claims),
-                    "robustness_status": robustness_check.status
+                    "robustness_status": robustness_check.status,
+                    "verification_status": verification_summary["status"],
+                    "verification_summary": verification_summary,
                 }
+            )
+        else:
+            # Empty provider response with no tool call and no explicit error must fail closed.
+            return AskResponse(
+                success=False,
+                question=question,
+                answer="",
+                claims=[],
+                evidence=evidence_items,
+                analysis=None,
+                tool_calls=tool_call_records,
+                metadata={
+                    "total_turns": turn,
+                    "max_turns": bounded_turns,
+                    "total_tool_calls": len(tool_call_records),
+                    "termination_reason": "EMPTY_RESPONSE",
+                },
+                error="Provider returned an empty response.",
             )
 
     # Max turns reached without explicit content finish
@@ -574,20 +712,8 @@ def run_investigation_loop(
             final_summary += f" Last tool call failed: {last_rec.result.error_message}"
 
     claims, final_evidence = _build_claims_and_evidence(final_summary, evidence_items)
-
-    # Deterministic Claim Checker Integration for turn boundary summary
-    try:
-        verify_res = verify_answer(llm_text=final_summary, evidence_list=final_evidence, tolerance=0.05)
-        if verify_res and verify_res.total_claims > 0:
-            verified_sentences = {vc.sentence for vc in verify_res.verified}
-            unverified_sentences = {vc.sentence for vc in verify_res.unverified}
-            for cl in claims:
-                if cl.claim_text in verified_sentences or any(vc.sentence in cl.claim_text for vc in verify_res.verified):
-                    cl.is_supported = True
-                elif cl.claim_text in unverified_sentences or any(vc.sentence in cl.claim_text for vc in verify_res.unverified):
-                    cl.is_supported = False
-    except Exception as v_err:
-        logger.warning("Claim verification integration error: %s", v_err)
+    verify_res, verify_error = _apply_claim_verification(final_summary, claims, final_evidence, tolerance=0.05)
+    verification_summary = _build_verification_summary(verify_res, error_occurred=verify_error)
 
     robustness_check = _evaluate_orchestrated_robustness(
         robustness_engine=robustness_engine,
@@ -602,7 +728,7 @@ def run_investigation_loop(
     )
 
     return AskResponse(
-        success=True,
+        success=False,
         question=question,
         answer=final_summary,
         claims=claims,
@@ -616,6 +742,10 @@ def run_investigation_loop(
             "total_evidence_items": len(final_evidence),
             "total_claims": len(claims),
             "robustness_status": robustness_check.status,
-            "boundary_reached": True
-        }
+            "boundary_reached": True,
+            "termination_reason": "LIMIT_REACHED",
+            "verification_status": verification_summary["status"],
+            "verification_summary": verification_summary,
+        },
+        error=f"Investigation reached the maximum allowed turn boundary ({bounded_turns} turns).",
     )

@@ -9,6 +9,7 @@ from app.core.auth import decode_access_token, get_password_hash
 from app.models.business_data import Base
 from app.models.user import User
 from app.models.investigation import Investigation, InvestigationReview, InvestigationTurn
+from app.schemas.authorization import AuthorizedDataContext
 
 security_scheme = HTTPBearer(auto_error=False)
 
@@ -164,3 +165,19 @@ def require_roles(*allowed_roles: str):
             detail=f"User with role '{current_user.role}' is not authorized to access this resource."
         )
     return dependency
+
+
+def get_authorized_data_context(
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN")),
+) -> Optional[AuthorizedDataContext]:
+    """
+    Fail-closed C4 authorization context dependency for Wave 1 (CP1).
+
+    Workspace and DatasetRegistry ORM models are introduced in Wave 2 (A4.3/A2),
+    so this dependency grants NO analytical table access by default and NEVER
+    reads allowed_tables or workspace claims from client payloads or LLM output.
+    Isolated CP1 tests may inject explicit test-only contexts via FastAPI
+    dependency_overrides.
+    """
+    _ = current_user
+    return None

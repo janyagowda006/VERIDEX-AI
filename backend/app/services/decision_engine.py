@@ -1,4 +1,5 @@
 import math
+import re
 from typing import List, Dict, Any, Optional, Tuple, Union
 from app.schemas.evidence import EvidenceItem, EvidenceType
 from app.schemas.decision import (
@@ -30,6 +31,28 @@ def _safe_float(val: Any) -> Optional[float]:
         except (ValueError, TypeError, OverflowError):
             return None
     return None
+
+
+_MINIMIZE_INTENT_RE = re.compile(
+    r"\b("
+    r"minimize|minimise|lowest|least|worst|smallest|reduce|lower|cut|"
+    r"cost|costs|expense|expenses|risk|risks|churn|cancellation|cancellations|"
+    r"refund|refunds|defect|defects|latency|delay|delays|loss|losses"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def detect_question_intent(question: Optional[str]) -> str:
+    """
+    J8: Deterministically detects whether a business question implies a
+    minimization or maximization objective for single-metric ranking.
+    Avoids treating diagnostic phrasing (e.g. 'why did revenue drop?') as
+    a minimization objective.
+    """
+    if not question or not isinstance(question, str):
+        return "maximize"
+    return "minimize" if _MINIMIZE_INTENT_RE.search(question) else "maximize"
 
 
 def _safe_numeric_conversion(val: Any) -> Any:
@@ -611,34 +634,131 @@ class DecisionEngine:
 
         if query_data and len(query_data) > 0:
             first_row = query_data[0]
-            # Identify primary entity key and metric column
-            eff_key = key_col or next((c for c in ["candidate_id", "candidate", "name", "id", "region", "product_name", "customer_name", "category"] if c in first_row), list(first_row.keys())[0])
-            num_cols = [c for c, v in first_row.items() if isinstance(v, (int, float))]
+            # Identify primary entity key and metric column (exclude booleans from numeric cols)
+            eff_key = key_col or next(
+                (c for c in ["candidate_id", "candidate", "name", "id", "region", "product_name", "customer_name", "category"] if c in first_row),
+                list(first_row.keys())[0]
+            )
+            num_cols = [
+                c for c, v in first_row.items()
+                if c != eff_key and _is_valid_finite_number(v)
+            ]
+            if not num_cols:
+                # Fallback: check remaining rows for a numeric metric column
+                num_cols = [
+                    c for c in first_row.keys()
+                    if c != eff_key and any(_is_valid_finite_number(r.get(c)) for r in query_data if isinstance(r, dict))
+                ]
 
             if num_cols:
                 metric_col = num_cols[0]
-                rankings = self.rank_candidates(query_data, key_col=eff_key, metric_col=metric_col, top_n=5)
+                objective = detect_question_intent(question)
+                ascending = objective == "minimize"
+
+                valid_rows: List[Dict[str, Any]] = []
+                excluded_invalid = 0
+                for row in query_data:
+                    if not isinstance(row, dict) or not _is_valid_finite_number(row.get(metric_col)):
+                        excluded_invalid += 1
+                        continue
+                    valid_rows.append(row)
+
+                limitations: List[str] = []
+                if excluded_invalid > 0:
+                    limitations.append(
+                        f"Excluded {excluded_invalid} candidate record(s) with missing or non-finite '{metric_col}' values."
+                    )
+
+                if not valid_rows:
+                    rec = self.build_recommendation(
+                        action_title="Gather additional data",
+                        rationale=f"No valid finite numeric observations found for metric '{metric_col}'.",
+                        supporting_evidence_ids=fact_ids,
+                        robustness_status="INSUFFICIENT_EVIDENCE",
+                        limitations=limitations or ["All candidate metric values were missing or invalid."],
+                    )
+                    summary = f"Decision analysis found insufficient valid numeric evidence for '{metric_col}'."
+                    return DecisionAnalysis(
+                        analysis_id=anal_id,
+                        summary=summary,
+                        criteria_evaluated=criteria_list,
+                        rankings=[],
+                        recommendation=rec,
+                        robustness=robustness,
+                    )
+
+                raw_rankings = self.rank_candidates(
+                    valid_rows, key_col=eff_key, metric_col=metric_col, top_n=5, ascending=ascending
+                )
+                # Detect exact tie among ranked candidates
+                top_val_num = float(raw_rankings[0][metric_col]) if raw_rankings else 0.0
+                tied_count = sum(
+                    1 for r in raw_rankings
+                    if math.isclose(float(r[metric_col]), top_val_num, rel_tol=1e-9, abs_tol=1e-9)
+                )
+                has_tie = tied_count > 1
+                if has_tie:
+                    limitations.append(
+                        f"Exact tie detected at rank 1 across {tied_count} candidates on '{metric_col}' ({top_val_num}); tie-break order follows deterministic input/rank order."
+                    )
+
+                # Standardize Contract C13 keys while preserving legacy keys
+                rankings = []
+                for item in raw_rankings:
+                    cand_id = str(item.get(eff_key))
+                    score_val = float(item.get(metric_col))
+                    detail_copy = dict(item.get("details") or {})
+                    detail_copy["objective"] = objective
+                    detail_copy["tied"] = math.isclose(score_val, top_val_num, rel_tol=1e-9, abs_tol=1e-9) and has_tie
+                    rankings.append({
+                        "candidate_id": cand_id,
+                        "rank": item["rank"],
+                        "score": score_val,
+                        eff_key: item.get(eff_key),
+                        metric_col: item.get(metric_col),
+                        "details": detail_copy,
+                    })
 
                 top_candidate = rankings[0] if rankings else None
                 top_val = top_candidate.get(metric_col) if top_candidate else 0.0
 
                 crit = self.evaluate_criterion(
-                    criterion_name=f"Top {eff_key.capitalize()} Value Evaluation",
+                    criterion_name=f"{'Lowest' if ascending else 'Top'} {eff_key.capitalize()} Value Evaluation",
                     metric_name=metric_col,
-                    operator=">",
+                    operator="<" if ascending else ">",
                     threshold_value=0.0,
                     actual_value=top_val
                 )
                 criteria_list.append(crit)
 
-                action_title = f"Prioritize {eff_key.capitalize()} '{top_candidate[eff_key]}'" if top_candidate else "Investigate top business segment"
-                rationale = f"Observed top performance in '{top_candidate[eff_key]}' with {metric_col} = {top_val} based on verified database evidence." if top_candidate else "Database query returned metrics."
+                if top_candidate:
+                    if ascending:
+                        action_title = f"Focus minimization review on {eff_key.capitalize()} '{top_candidate['candidate_id']}'"
+                        rationale = (
+                            f"Objective detected as minimization; lowest observed '{metric_col}' is "
+                            f"{top_val} for '{top_candidate['candidate_id']}' based on verified database evidence."
+                        )
+                    else:
+                        action_title = f"Prioritize {eff_key.capitalize()} '{top_candidate[eff_key]}'"
+                        rationale = (
+                            f"Observed top performance in '{top_candidate[eff_key]}' with {metric_col} = {top_val} "
+                            f"based on verified database evidence."
+                        )
+                else:
+                    action_title = "Investigate top business segment"
+                    rationale = "Database query returned metrics."
+
+                if rob_status == "SENSITIVE":
+                    limitations.append("Robustness status is SENSITIVE; validate ranking assumptions before acting.")
+                elif rob_status == "INSUFFICIENT_EVIDENCE":
+                    limitations.append("Robustness check returned INSUFFICIENT_EVIDENCE; treat ranking as preliminary.")
 
                 rec = self.build_recommendation(
                     action_title=action_title,
                     rationale=rationale,
                     supporting_evidence_ids=fact_ids,
-                    robustness_status=rob_status
+                    robustness_status=rob_status,
+                    limitations=limitations,
                 )
             else:
                 rec = self.build_recommendation(

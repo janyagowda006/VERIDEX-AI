@@ -13,9 +13,10 @@ if backend_dir not in sys.path:
 from app.models.business_data import Base
 from app.services.data_ingestion import ingest_csv_to_db
 from scripts.generate_data import generate_synthetic_data
-from app.ai.provider import MockLLMProvider, get_llm_provider, GeminiProvider
+from app.ai.provider import MockLLMProvider, GeminiProvider
 from app.ai.eval.evaluator import BenchmarkRunner
 from app.ai.eval.schemas import BenchmarkReport
+from app.schemas.authorization import AuthorizedDataContext
 
 
 def create_eval_db_session():
@@ -56,20 +57,29 @@ def format_report_markdown(report: BenchmarkReport) -> str:
     md.append("================================================================================")
     md.append(f"Timestamp:          {report.timestamp}")
     md.append(f"Benchmark Version:  {report.benchmark_version}")
-    md.append(f"LLM Provider:       {report.provider_name.upper()}")
+    md.append(f"Git Commit:         {report.git_commit or 'UNAVAILABLE'}")
+    md.append(f"LLM Provider:       {report.provider_name.upper()} ({report.provider_mode})")
     md.append(f"Total Cases:        {report.total_cases}")
-    md.append(f"Successful Cases:   {report.successful_cases} ({round(report.successful_cases / report.total_cases * 100, 1)}%)")
+    md.append(f"Successful Cases:   {report.successful_cases} ({round(report.successful_cases / max(report.total_cases, 1) * 100, 1)}%)")
     md.append(f"Failed Cases:       {report.failed_cases}")
+    md.append(f"Unexecuted Cases:   {report.unexecuted_cases}")
     md.append("--------------------------------------------------------------------------------")
+    def _fmt(val):
+        return "N/A (0 denom)" if val is None else f"{round(val * 100, 1)}%"
     md.append("AGGREGATE AI QUALITY METRICS:")
-    md.append(f"  * SQL Execution Success Rate:   {round(report.sql_execution_success_rate * 100, 1)}%")
-    md.append(f"  * Claim Groundedness Rate:      {round(report.groundedness_rate * 100, 1)}%")
-    md.append(f"  * Citation Precision:           {round(report.citation_precision * 100, 1)}%")
-    md.append(f"  * Citation Recall:              {round(report.citation_recall * 100, 1)}%")
-    md.append(f"  * Unsupported Claim Rate:       {round(report.unsupported_claim_rate * 100, 1)}%")
-    md.append(f"  * Decision Agreement Rate:      {round(report.decision_agreement_rate * 100, 1)}%")
-    md.append(f"  * Robustness Agreement Rate:    {round(report.robustness_agreement_rate * 100, 1)}%")
+    md.append(f"  * SQL Execution Success Rate:   {_fmt(report.sql_execution_success_rate)}")
+    md.append(f"  * Authorized Table Compliance:  {_fmt(report.authorized_table_compliance_rate)}")
+    md.append(f"  * Tool Selection Accuracy:      {_fmt(report.tool_selection_accuracy)}")
+    md.append(f"  * Numerical Accuracy Rate:      {_fmt(report.numerical_accuracy_rate)}")
+    md.append(f"  * Claim Groundedness Rate:      {_fmt(report.groundedness_rate)}")
+    md.append(f"  * Claim Verification Pass Rate: {_fmt(report.claim_verification_rate)}")
+    md.append(f"  * Citation Precision:           {_fmt(report.citation_precision)}")
+    md.append(f"  * Citation Recall:              {_fmt(report.citation_recall)}")
+    md.append(f"  * Unsupported Claim Rate:       {_fmt(report.unsupported_claim_rate)}")
+    md.append(f"  * Decision Agreement Rate:      {_fmt(report.decision_agreement_rate)}")
+    md.append(f"  * Robustness Agreement Rate:    {_fmt(report.robustness_agreement_rate)}")
     md.append(f"  * Average Turn Latency:         {report.average_latency_ms} ms")
+    md.append(f"  * Metric Denominators:          {report.metric_denominators}")
     md.append("================================================================================")
     md.append("PER-CASE EVALUATION BREAKDOWN:")
     md.append("--------------------------------------------------------------------------------")
@@ -103,13 +113,20 @@ def main():
     db_session = create_eval_db_session()
 
     if use_live:
-        api_key = os.getenv("GEMINI_API_KEY")
+        api_key = os.getenv("GEMINI_API_KEY") or os.getenv("LLM_API_KEY")
         if not api_key:
-            print("ERROR: --live mode specified but GEMINI_API_KEY is not set in environment.")
-            sys.exit(1)
+            print("LIVE_GEMINI_UNEXECUTED: --live specified but neither GEMINI_API_KEY nor LLM_API_KEY is set.")
+            sys.exit(2)
         provider = GeminiProvider(api_key=api_key)
     else:
         provider = MockLLMProvider()
+
+    eval_auth_ctx = AuthorizedDataContext(
+        workspace_id="ws_eval_isolated",
+        user_id="usr_eval_synthetic",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
 
     runner = BenchmarkRunner()
     report = runner.run_benchmark(
@@ -117,7 +134,8 @@ def main():
         provider=provider,
         max_turns=3,
         provider_name=provider_name,
-        persist_investigations=persist
+        persist_investigations=persist,
+        auth_context=eval_auth_ctx,
     )
     db_session.close()
 

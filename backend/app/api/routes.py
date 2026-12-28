@@ -13,6 +13,7 @@ from app.services.metrics import calculate_net_revenue
 from app.services.schema_introspection import get_database_schema
 from app.tools.sql_tool import execute_read_only_sql
 from app.schemas.sql_tool import SQLQueryRequest, SQLQueryResult, SchemaContext
+from app.schemas.authorization import AuthorizedDataContext
 from app.schemas.ai import AskRequest, AskResponse
 from app.schemas.auth import LoginRequest, Token, UserRead
 from app.schemas.data_upload import DataSourceUploadResponse
@@ -42,7 +43,12 @@ from app.schemas.audit import AuditLogResponse
 from app.ai.provider import BaseLLMProvider, get_llm_provider
 from app.ai.orchestrator import run_investigation_loop
 from app.core.auth import verify_password, create_access_token
-from app.api.deps import get_current_user, require_roles, seed_default_users_if_needed
+from app.api.deps import (
+    get_authorized_data_context,
+    get_current_user,
+    require_roles,
+    seed_default_users_if_needed,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -201,24 +207,29 @@ def db_status_check(
 def run_sql_query_tool(
     request: SQLQueryRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles("ANALYST", "ADMIN"))
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN")),
+    auth_context: Optional[AuthorizedDataContext] = Depends(get_authorized_data_context),
 ):
     """
-    Tool endpoint executing read-only SQL queries against business database.
+    Tool endpoint executing read-only SQL queries against authorized tables only.
+    Preserves request.max_rows and enforces server-resolved C4 context.
     """
-    return execute_read_only_sql(request.sql, db)
+    _ = current_user
+    return execute_read_only_sql(db, request, auth_context=auth_context)
 
 
 @router.get("/api/tools/sql-schema", response_model=SchemaContext)
 @router.get("/api/tools/schema", response_model=SchemaContext)
 def get_sql_schema_tool(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles("ANALYST", "ADMIN"))
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN")),
+    auth_context: Optional[AuthorizedDataContext] = Depends(get_authorized_data_context),
 ):
     """
-    Tool endpoint returning dynamic database schema context.
+    Tool endpoint returning C4-authorized database schema context.
     """
-    return get_database_schema(db)
+    _ = current_user
+    return get_database_schema(db, auth_context=auth_context)
 
 
 @router.post("/api/data-sources/upload", response_model=DataSourceUploadResponse, status_code=status.HTTP_201_CREATED)
@@ -333,7 +344,8 @@ def ask_business_question(
     req: Request = None,
     db: Session = Depends(get_db),
     provider: BaseLLMProvider = Depends(get_llm_provider),
-    current_user: User = Depends(require_roles("ANALYST", "ADMIN"))
+    current_user: User = Depends(require_roles("ANALYST", "ADMIN")),
+    auth_context: Optional[AuthorizedDataContext] = Depends(get_authorized_data_context),
 ):
     """
     Natural language decision intelligence endpoint.
@@ -364,7 +376,8 @@ def ask_business_question(
             db=db,
             provider=provider,
             max_turns=request.max_turns or 3,
-            prior_turns=prior_turns
+            prior_turns=prior_turns,
+            auth_context=auth_context,
         )
         end_time = time.perf_counter()
         exec_ms = (end_time - start_time) * 1000.0

@@ -239,12 +239,20 @@ def test_investigation_persistence_receives_enhanced_ask_response(test_db_sessio
     Verifies that running investigation loop returns AskResponse containing analysis.robustness
     and persists record into DB correctly.
     """
+    from app.schemas.authorization import AuthorizedDataContext
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
     provider = MockLLMProvider()
     res = run_investigation_loop(
         question="What is our gross revenue by region?",
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=ctx
     )
 
     assert res.success is True

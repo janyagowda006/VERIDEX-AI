@@ -28,11 +28,19 @@ def test_phase_8a_simple_sql_workflow(test_db_session):
     provider = MockLLMProvider()
     question = "What was our total revenue last month?"
 
+    from app.schemas.authorization import AuthorizedDataContext
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
     response = run_investigation_loop(
         question=question,
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=ctx
     )
 
     # 1. API execution success
@@ -86,11 +94,19 @@ def test_phase_8b_driver_decomposition_workflow(test_db_session):
     provider = MockLLMProvider()
     question = "Revenue fell last month. What were the main drivers?"
 
+    from app.schemas.authorization import AuthorizedDataContext
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
     response = run_investigation_loop(
         question=question,
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=ctx
     )
 
     # 1. driver_decomposition tool selected
@@ -129,11 +145,19 @@ def test_phase_8c_campaign_impact_workflow(test_db_session):
     provider = MockLLMProvider()
     question = "Did the campaign improve revenue?"
 
+    from app.schemas.authorization import AuthorizedDataContext
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
     response = run_investigation_loop(
         question=question,
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=ctx
     )
 
     # 1. campaign_impact selected
@@ -167,11 +191,19 @@ def test_phase_8d_complex_multi_tool_workflow(test_db_session):
     provider = MockLLMProvider()
     question = "Revenue fell last month. Why, and did the campaign help?"
 
+    from app.schemas.authorization import AuthorizedDataContext
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers", "products", "orders", "order_items"),
+        core_tables_enabled=True,
+    )
     response = run_investigation_loop(
         question=question,
         db=test_db_session,
         provider=provider,
-        max_turns=3
+        max_turns=3,
+        auth_context=ctx
     )
 
     # 1. Multiple tool calls executed & persisted
@@ -256,7 +288,8 @@ def test_phase_8f_insufficient_evidence_workflow(test_db_session):
         max_turns=1
     )
 
-    assert response.success is True
+    assert response.success is False
+    assert response.metadata.get("termination_reason") == "LIMIT_REACHED"
     assert response.analysis is not None
     assert response.analysis.robustness is not None
     assert response.analysis.robustness.status in ("INSUFFICIENT_EVIDENCE", "STABLE", "SENSITIVE")
@@ -280,8 +313,35 @@ def test_phase_8g_tool_failure_workflow(test_db_session):
     assert res_malformed.success is False
     assert res_malformed.error_type == "MALFORMED_ARGUMENT"
 
-    # 3. SQL Syntax Error
-    res_sql_err = registry.execute_tool("sql_query", test_db_session, {"sql": "SELECT * FROM non_existent_table_12345"})
+    # 3. Missing-table error when table is explicitly in test allowlist (and unauthorized otherwise)
+    from app.schemas.authorization import AuthorizedDataContext
+    unauth_ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("customers",),
+        core_tables_enabled=True,
+    )
+    res_unauth = registry.execute_tool(
+        "sql_query",
+        test_db_session,
+        {"sql": "SELECT * FROM non_existent_table_12345"},
+        auth_context=unauth_ctx,
+    )
+    assert res_unauth.success is False
+    assert res_unauth.error_type == "UNAUTHORIZED_TABLE"
+
+    missing_ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("non_existent_table_12345",),
+        core_tables_enabled=False,
+    )
+    res_sql_err = registry.execute_tool(
+        "sql_query",
+        test_db_session,
+        {"sql": "SELECT * FROM non_existent_table_12345"},
+        auth_context=missing_ctx,
+    )
     assert res_sql_err.success is False
     assert res_sql_err.error_type in ("SQL_EXECUTION_ERROR", "UNKNOWN_IDENTIFIER")
     assert "error" in res_sql_err.error_message.lower() or "syntax" in res_sql_err.error_message.lower() or "relation" in res_sql_err.error_message.lower() or "no such table" in res_sql_err.error_message.lower()

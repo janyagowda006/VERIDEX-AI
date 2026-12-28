@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from app.main import app
 from app.core.db import get_db
+from app.schemas.authorization import AuthorizedDataContext
 from app.tools.sql_tool import validate_sql_safety, execute_read_only_sql
 from app.schemas.sql_tool import SQLQueryRequest
 from app.tools.registry import ToolRegistry
@@ -30,7 +31,16 @@ client = TestClient(app)
 # -------------------------------------------------------------------
 
 def test_sql_safety_select_allowed():
-    is_valid, err_type, err_msg = validate_sql_safety("SELECT * FROM orders WHERE quarter = 'Q1'")
+    ctx = AuthorizedDataContext(
+        workspace_id="ws_test",
+        user_id="usr_test",
+        allowed_tables=("orders",),
+        core_tables_enabled=True,
+    )
+    is_valid, err_type, err_msg = validate_sql_safety(
+        "SELECT * FROM orders WHERE quarter = 'Q1'",
+        auth_context=ctx,
+    )
     assert is_valid is True
     assert err_type is None
 
